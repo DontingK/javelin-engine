@@ -35,13 +35,11 @@ const float PI = 3.14159265359;
 // 屏外命中的反照率（中性灰：不给假材质色，但也不把反射压死）
 const float FALLBACK_ALBEDO = 0.5;
 
-float radicalInverse(uint bits) {
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10;
+// 精度安全的二维 hash（与 rtgi.compute 同款；大坐标下 sin 系 hash 精度会崩）
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 // 反射方向的粗糙度抖动：把方向绕切线偏一个小角度。偏角 = roughness² 乘以 lobe 比例，
@@ -107,9 +105,12 @@ void main() {
     if (dot(R, n) < 0.0) {
         R = n;   // 数值退化兜底（法线朝背后时）
     }
-    // 帧序号驱动抖动相位，跨帧不重复（B8 时域累积时样本分布均匀）
-    vec2 jitter = vec2(radicalInverse(uint(px.y) * 32771u + uint(pc.params.y) * 7u),
-                       radicalInverse(uint(px.x) * 32749u + uint(pc.params.y) * 13u));
+    // 逐像素 × 逐帧 2D hash 抖动：原 radicalInverse(px.y·K)/radicalInverse(px.x·K) 构造
+    // 行/列可分离——整行共享半径、整列共享方位角，命中/打空沿列相干成竖条纹（2026-11-28
+    // 实机抓帧实锤）；hash 逐像素解相关后 raw 为雪花噪，交给 B8 时域累积收敛。帧号取模防精度损失
+    float frame = mod(pc.params.y, 1024.0);
+    vec2 jitter = vec2(hash12(vec2(px) + frame * 17.0),
+                       hash12(vec2(px) + frame * 29.0 + 137.0));
     vec3 dir = perturbAround(R, n, rough, jitter);
 
     // cull mask 两位全要（RayTracingScene.MASK_ALL）：反射看得见透明物（玻璃），

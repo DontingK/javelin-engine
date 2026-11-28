@@ -32,8 +32,9 @@ import java.util.Map;
  * {@link RenderingSystem#rtDenoiseScratchFor}。每段各占一个 RenderGraph compute Pass
  * （storage 写 → 采样读的布局转换与屏障由图执行器按声明自动插入，22.4 迁移纪律）。</p>
  *
- * <p>历史失效判据（直出当前帧、年龄归 1）：断帧 / 纹理换代（resize）/ 相机移动 /
- * prevViewProj 缺失——来源 {@code TaaHistory}，口径与 TaaPass 一致。</p>
+ * <p>历史失效判据（直出当前帧、年龄归 1）：断帧 / 纹理换代（resize）/ prevViewProj 缺失
+ * ——来源 {@code TaaHistory}。相机移动不作废历史：temporal 段内重投影 + 世界位置离散度
+ * 拒绝即处理移动帧（B8 前置①，2026-11-28 落码）。</p>
  */
 public final class RTDenoiser {
 

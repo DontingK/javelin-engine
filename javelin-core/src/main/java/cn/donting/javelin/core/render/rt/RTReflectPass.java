@@ -85,6 +85,8 @@ public final class RTReflectPass implements RenderPass {
     private String currentViewName;
     /** 历史代取键缓存（usage+代 → 视口名；ping-pong 读代跨帧稳定） */
     private final java.util.Map<String, String> lastViewNames = new java.util.HashMap<>();
+    /** 本视口最近一次 temporal 进图的帧号（断档检测：首启/关档恢复/空 TLAS 帧后历史纹理是未定义内容） */
+    private final java.util.Map<String, Long> denoiseFrames = new java.util.HashMap<>();
     private final Matrix4f viewProjCopy = new Matrix4f();
     private final float[] viewProjPack = new float[16];
     private final ByteBuffer push = ByteBuffer.allocateDirect(PUSH_BYTES)
@@ -162,9 +164,15 @@ public final class RTReflectPass implements RenderPass {
         boolean historyValid = false;
         if (denoise) {
             prevViewProj = renderingSystem.rtPrevViewProjFor(viewName);
+            // 相机移动不作废历史（B8 前置①落码，与 RTGIPass 同口径）：重投影 + 离散度
+            // 拒绝在着色器内处理移动帧；只有断帧/纹理换代/prevViewProj 缺失才直出
+            // 断档检测：本 Pass 上一帧没跑 temporal（首次启用/关档恢复/空 TLAS 帧），历史
+            // 纹理是未定义显存——垃圾 age 让混合权重趋零甚至 NaN，噪声永久自我循环
+            // （2026-11-28 本 Pass 首启实锤），必须直出一帧重建
             historyValid = prevViewProj != null
-                    && !renderingSystem.rtCameraMoved(viewName)
-                    && renderingSystem.rtPrevFrameFor(viewName) == ctx.frame().frameIndex() - 1;
+                    && renderingSystem.rtPrevFrameFor(viewName) == ctx.frame().frameIndex() - 1
+                    && denoiseFrames.getOrDefault(viewName, Long.MIN_VALUE)
+                            == ctx.frame().frameIndex() - 1;
         }
 
         graph.addComputePass(viewName + ":" + PASS_NAME, pass -> {
@@ -221,6 +229,7 @@ public final class RTReflectPass implements RenderPass {
         denoiser.addTemporalPass(viewName + "#refT", graph,
                 viewName + ":" + PASS_NAME + ":Temporal",
                 reflect, histRead, worldPos, prevViewProj, historyValid);
+        denoiseFrames.put(viewName, ctx.frame().frameIndex());
         Texture scratch = renderingSystem.rtDenoiseScratchFor(viewName, DENOISE_USAGE);
         denoiser.addAtrousPass(viewName + "#refA1", graph,
                 viewName + ":" + PASS_NAME + ":Atrous1",

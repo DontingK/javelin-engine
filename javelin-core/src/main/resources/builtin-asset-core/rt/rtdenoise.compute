@@ -17,10 +17,11 @@
 // 掠射面/墙面反射跨几何糊到一起。深度容差按邻域世界位置步进自适应（斜面上不误拒）。
 // temporal 段的 binding4（法线槽）由 Java 侧绑世界位置占位——本段不读它，描述符不空即可。
 //
-// 分辨率口径（2026-11-27 重影修复）：uIn/uOut/历史与 scratch 同为半分辨率，texelFetch 的
-// px 坐标只对它们合法；uWorldPos/uNormal 是**全分辨率** G-Buffer，必须按半分辨率 uv 归一采样
-// （rtgiSampler LINEAR，落在两纹素边上 = 2×2 盒式降采样口径）——此前 texelFetch 直接拿半
-// 分辨率 px 采全分辨率图，只读到左上四分之一区域，重投影/保边权重全错（反射重影根因）。
+// 分辨率口径（2026-11-28 二次修正）：uIn/uOut/历史与 scratch 同为半分辨率，texelFetch 的
+// px 坐标只对它们合法；uWorldPos/uNormal 是**全分辨率** G-Buffer，半分辨率像素 px 对应的
+// 全分辨率纹素是 **2×p**——归一化 uv = (2p+0.5)/全分辨率尺寸。此前两版都错：texelFetch(px)
+// 与 (p+0.5)/全尺寸 都只读到屏幕左下四分之一区域（后者除错了尺寸、映射与前者相同），
+// 重投影源/保边权全取自错误表面——时域累积永不收敛（temporal 输出恒为 raw 噪点）。
 
 #version 460
 
@@ -45,8 +46,8 @@ const int MODE_ATROUS = 1;
 // 光源/材质改动不至于滞后一整屏）
 const float MIN_FEEDBACK = 1.0 / 64.0;
 
-// G-Buffer（全分辨率）按半分辨率像素坐标归一采样：texelFetch 不能跨分辨率用
-vec2 gUV(ivec2 p) { return (vec2(p) + 0.5) / vec2(textureSize(uWorldPos, 0)); }
+// 半分辨率像素 → 全分辨率 G-Buffer uv：对应纹素是 2p（取块内首纹素中心，NEAREST 点采）
+vec2 gUV(ivec2 p) { return (vec2(p) * 2.0 + 0.5) / vec2(textureSize(uWorldPos, 0)); }
 
 void temporalAccumulate(ivec2 px, ivec2 size) {
     vec4 cur = texelFetch(uIn, px, 0);
