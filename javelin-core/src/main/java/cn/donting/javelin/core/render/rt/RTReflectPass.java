@@ -164,8 +164,9 @@ public final class RTReflectPass implements RenderPass {
         boolean historyValid = false;
         if (denoise) {
             prevViewProj = renderingSystem.rtPrevViewProjFor(viewName);
-            // 相机移动不作废历史（B8 前置①落码，与 RTGIPass 同口径）：重投影 + 离散度
-            // 拒绝在着色器内处理移动帧；只有断帧/纹理换代/prevViewProj 缺失才直出
+            // 相机移动恢复累积（前置①第二次回摆，2026-11-28）：移动作废会让转动帧直出
+            // raw 闪烁；拖影改由着色器侧 TAA 式 3×3 邻域钳制治理；
+            // 断帧/纹理换代/prevViewProj 缺失同判直出
             // 断档检测：本 Pass 上一帧没跑 temporal（首次启用/关档恢复/空 TLAS 帧），历史
             // 纹理是未定义显存——垃圾 age 让混合权重趋零甚至 NaN，噪声永久自我循环
             // （2026-11-28 本 Pass 首启实锤），必须直出一帧重建

@@ -85,43 +85,6 @@ public class RayTraceDebugAppState extends AbsEditorAppState {
             requestMode(nextMode(desiredMode));
         }
         RenderingSystem rs = engine.renderingSystem();
-        // F10：光追阴影混合档循环 0 → 25 → 50 → 75 → 100（%）。0 = 纯 CSM，100 = 全替换，
-        // 中间值即两路混合——用来在不改代码的前提下做 A/B
-        if (Input.wasPressed(KeyCode.F10) && rs != null) {
-            int next = switch (rs.rtShadowMode()) {
-                case 0 -> 25;
-                case 25 -> 50;
-                case 50 -> 75;
-                case 75 -> 100;
-                default -> 0;
-            };
-            rs.setRtShadowMode(next);
-            log.info("光追阴影混合档: {}%（0 = 纯 CSM，100 = 全替换）", next);
-        }
-        // F11：光追 GI 混合档循环（同上口径）。0 = 环境项走常量，100 = 全替换
-        if (Input.wasPressed(KeyCode.F11) && rs != null) {
-            int next = switch (rs.rtgiMode()) {
-                case 0 -> 25;
-                case 25 -> 50;
-                case 50 -> 75;
-                case 75 -> 100;
-                default -> 0;
-            };
-            rs.setRtgiMode(next);
-            log.info("光追 GI 混合档: {}%（0 = 常量环境项，100 = 全替换）", next);
-        }
-        // F12：光追反射强度循环（0 = 无环境镜面，100 = 全量；PBR 直接光高光不受影响）
-        if (Input.wasPressed(KeyCode.F12) && rs != null) {
-            int next = switch (rs.rtReflectMode()) {
-                case 0 -> 25;
-                case 25 -> 50;
-                case 50 -> 75;
-                case 75 -> 100;
-                default -> 0;
-            };
-            rs.setRtReflectMode(next);
-            log.info("光追反射档: {}%（0 = 无环境镜面，100 = 全量）", next);
-        }
         ready = engine.device().rayQueryEnabled() && rs != null && rs.rayTracingScene() != null;
         reconcile(pipeline);
         refreshStatusRow(rs);

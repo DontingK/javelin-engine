@@ -33,8 +33,9 @@ import java.util.Map;
  * （storage 写 → 采样读的布局转换与屏障由图执行器按声明自动插入，22.4 迁移纪律）。</p>
  *
  * <p>历史失效判据（直出当前帧、年龄归 1）：断帧 / 纹理换代（resize）/ prevViewProj 缺失
- * ——来源 {@code TaaHistory}。相机移动不作废历史：temporal 段内重投影 + 世界位置离散度
- * 拒绝即处理移动帧（B8 前置①，2026-11-28 落码）。</p>
+ * ——来源 {@code TaaHistory}。相机移动帧恢复累积（2026-11-28 第二次回摆）：「移动作废」
+ * 会让转动帧直出 raw 闪烁；「移动混合」的拖影改由着色器侧 TAA 式 3×3 邻域钳制治理，
+ * 另有 NaN/Inf 显式拦截兜底垃圾历史（未定义显存穿透比较判据、按 α 自我循环）。</p>
  */
 public final class RTDenoiser {
 
@@ -46,6 +47,8 @@ public final class RTDenoiser {
     private static final int WORKGROUP = 8;
     static final int MODE_TEMPORAL = 0;
     static final int MODE_ATROUS = 1;
+    /** 1:1 纹素拷贝（RT 阴影链专用：temporal 输出直接拷回消费图，不走 ATrous） */
+    static final int MODE_COPY = 2;
 
     /**
      * 排障旁路开关（2026-11-28）：{@code true} = 降噪链整段不进图，raw 直出（GI/反射图
@@ -114,7 +117,7 @@ public final class RTDenoiser {
             pass.addTextureRead(worldPos);
             pass.addTextureStorageWrite(histOut);
             pass.setRenderCallback(cmd -> dispatchDenoise(cmd, passKey, MODE_TEMPORAL,
-                    histOut, raw, history, worldPos, prevViewProj, historyValid, 0));
+                    histOut, raw, history, worldPos, worldPos, prevViewProj, historyValid, 0));
         });
     }
 
@@ -134,7 +137,27 @@ public final class RTDenoiser {
             pass.addTextureRead(normal);
             pass.addTextureStorageWrite(out);
             pass.setRenderCallback(cmd -> dispatchDenoise(cmd, passKey, MODE_ATROUS,
-                    out, in, null, worldPos, null, false, step));
+                    out, in, null, worldPos, normal, null, false, step));
+        });
+    }
+
+    /**
+     * copy 段：输入 → 输出 1:1 纹素拷贝（RT 阴影链专用）。二值可见性不过 ATrous——
+     * 保边位置容差按邻域世界位置跨度自适应，掠射面被放大到米级会把亮区沿表面糊进
+     * 阴影区（2026-11-28 实机定位）；时域累积的锥内抖动本身已平均出灰阶半影。
+     */
+    void addCopyPass(String passKey, RenderGraphBuilder graph, String graphName,
+                     Texture in, Texture out, Texture worldPos) {
+        if (!ensurePipeline()) {
+            return;
+        }
+        graph.addComputePass(graphName, pass -> {
+            pass.setPipeline(pipeline);
+            pass.addTextureRead(in);
+            pass.addTextureStorageWrite(out);
+            // 着色器 copy 段只读 uIn/uOut；history/worldPos/normal 槽按绑定完整性占位
+            pass.setRenderCallback(cmd -> dispatchDenoise(cmd, passKey, MODE_COPY,
+                    out, in, null, worldPos, worldPos, null, false, 1));
         });
     }
 
@@ -160,10 +183,10 @@ public final class RTDenoiser {
 
     private void dispatchDenoise(cn.donting.javelin.rhi.CommandBuffer cmd, String passKey,
                                  int mode, Texture out, Texture in, Texture history,
-                                 Texture worldPos, Matrix4f prevViewProj,
+                                 Texture worldPos, Texture normal, Matrix4f prevViewProj,
                                  boolean historyValid, int step) {
         cmd.bindPipeline(pipeline);
-        cmd.bindDescriptorSet(0, setFor(passKey, out, in, history, worldPos), 0, null);
+        cmd.bindDescriptorSet(0, setFor(passKey, out, in, history, worldPos, normal), 0, null);
         push.clear();
         (prevViewProj != null ? prevViewProj : identityMatrix).get(matrixPack);
         for (int i = 0; i < 16; i++) {
@@ -224,11 +247,12 @@ public final class RTDenoiser {
      * （纹理换代/resize）时整组退役重建。
      */
     private DescriptorSet setFor(String passKey, Texture out, Texture in, Texture history,
-                                 Texture worldPos) {
+                                 Texture worldPos, Texture normal) {
         String variant = passKey + "#" + Integer.toHexString(System.identityHashCode(out))
                 + "#" + Integer.toHexString(System.identityHashCode(in))
                 + "#" + Integer.toHexString(System.identityHashCode(history))
-                + "#" + Integer.toHexString(System.identityHashCode(worldPos));
+                + "#" + Integer.toHexString(System.identityHashCode(worldPos))
+                + "#" + Integer.toHexString(System.identityHashCode(normal));
         DescriptorSet cached = sets.get(variant);
         if (cached != null) {
             return cached;
@@ -248,14 +272,16 @@ public final class RTDenoiser {
             }
         }
         DescriptorSet created = device.createDescriptorSet(setLayout);
-        // 历史/法线槽不用的段以重复绑定占位（atrous 的 history 复用 in；法线槽由调用方
-        // 绑定集声明保证不空——temporal 段绑 normal 位传 worldPos，见各 Pass 装配）
+        // 历史槽不用的段以输入图占位（atrous 的 history 复用 in）；法线槽：atrous 保边权
+        // 必须读真法线（曾恒绑 worldPos——归一化世界位置当法线，跨几何几乎不拒绝，
+        // 阴影/GI 边缘互相渗漏，2026-11-28 修）；temporal 不读法线，传 worldPos 占位
         Texture histBind = history != null ? history : in;
+        Texture normalBind = normal != null ? normal : worldPos;
         created.update(DescriptorUpdate.storageTexture(0, out),
                 DescriptorUpdate.sampledTexture(1, in, renderingSystem.rtgiSampler()),
                 DescriptorUpdate.sampledTexture(2, histBind, renderingSystem.rtgiSampler()),
                 DescriptorUpdate.sampledTexture(3, worldPos, renderingSystem.gbufferSampler()),
-                DescriptorUpdate.sampledTexture(4, worldPos, renderingSystem.gbufferSampler()));
+                DescriptorUpdate.sampledTexture(4, normalBind, renderingSystem.gbufferSampler()));
         sets.put(variant, created);
         return created;
     }

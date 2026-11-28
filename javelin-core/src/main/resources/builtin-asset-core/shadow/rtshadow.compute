@@ -1,9 +1,17 @@
 #version 460
 // 光追阴影可见性图（P4-06 B5，Engine_RayTracing_Plan §2 B5）。
 //
-// 半分辨率逐像素：从 G-Buffer 世界位置沿「指向光源」方向对 TLAS 求交，输出
-// R8 可见性（1 = 受光 / 0 = 遮挡）。主渲染 shader 侧只采样这张图（无需 rayQuery，
-// 保持 450 版本不变），因此 RT 阴影进主链不改变材质着色器的编译目标。
+// 半分辨率逐像素：从 G-Buffer 世界位置沿「指向光源」方向对 TLAS 求交，输出可见性
+// （1 = 受光 / 0 = 遮挡）。主渲染 shader 侧只采样这张图（无需 rayQuery，保持 450
+// 版本不变），因此 RT 阴影进主链不改变材质着色器的编译目标。
+//
+// 边缘抗锯齿（REND-23-F，D 方案 2026-11-28 二次修正）：光源角半径锥内 8 tap 黄金角
+// 螺旋采样（起点留在表面原位），单帧即灰阶半影——移动帧 temporal 直出 raw 也不再
+// 有二值闪烁（单样本抖动在「移动帧作废历史」下转动即闪，同日实机）；相位逐帧轮换，
+// 静止帧经 B8 时域累积继续细化。近遮挡锐、远遮挡柔（接触硬化）。
+// 曾用「起点沿表面切向抖动」——掠射视角下半纹素足迹跨数米，起点被推过
+// 墙面/推进几何 → 墙根大片假阴影（同日实机实锤），起点位移方案作废。
+// 格式随之 R8 → RGBA16F（进 rtdenoise 链的存储口径）。降噪旁路时退化为单帧 8 tap 直出。
 //
 // 与 raytrace.compute 的 mode 2 同一套射线构造与偏移口径；差别只在输出（可见性 vs 距离）。
 #extension GL_EXT_ray_query : require
@@ -11,14 +19,26 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform accelerationStructureEXT uTlas;
-layout(binding = 1, r8) uniform image2D uVisibility;
+layout(binding = 1, rgba16f) uniform image2D uVisibility;  // RGBA16F：r=可见性（B8 链累积灰阶）
 layout(binding = 2) uniform sampler2D uWorldPos;   // RGBA32F：xyz=世界位置，w=有效标志
 layout(binding = 3) uniform sampler2D uNormal;     // RGBA16F：世界空间法线（防自交偏移用）
 
 layout(push_constant) uniform PushBlock {
     vec4 lightDir;   // xyz = 指向光源的方向（已归一化）
-    vec4 params;     // x = tMax（世界单位）/ y = 法线偏移 / z = 光方向偏移 / w 预留
+    vec4 params;     // x = tMax（世界单位）/ y = 法线偏移 / z = 光方向偏移 / w = 帧序号（抖动相位）
 } pc;
+
+// 精度安全的二维 hash（与 rtgi/rtreflect 同款）
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+const float PI = 3.14159265359;
+// 光源角半径（弧度，风格化取值；物理太阳 ≈0.005）：半影宽度 = 遮挡距离 × tan(SUN_CONE)，
+// 时域累积后近遮挡边缘锐、远遮挡柔（接触硬化）
+const float SUN_CONE = 0.02;
 
 void main() {
     ivec2 size = imageSize(uVisibility);
@@ -38,7 +58,18 @@ void main() {
     // 起点偏移（防自交）：沿世界法线推一段 + 沿光方向推一小段。只沿光方向推，薄面/掠射
     // 表面仍会自交；只沿法线推，法线背向光源时会把起点推进几何里。两者叠加最稳。
     vec3 n = normalize(texture(uNormal, uv).xyz);
-    vec3 origin = wp.xyz + n * pc.params.y + dir * pc.params.z;
+    // 光源锥内方向抖动（REND-23-F）：起点不动（起点位移会在掠射足迹下跨越几何、阴影
+    // 异常扩大，已实锤作废），方向在角半径锥内逐帧随机——时域累积 = 接触硬化软阴影
+    float frame = mod(pc.params.w, 1024.0);
+    vec2 rnd = vec2(hash12(vec2(px) + frame * 17.0),
+                    hash12(vec2(px) + frame * 29.0 + 137.0));
+    vec3 up = abs(dir.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tx = normalize(cross(up, dir));
+    vec3 ty = cross(dir, tx);
+    float ang = 2.0 * PI * rnd.x;
+    float rad = sqrt(rnd.y) * SUN_CONE;
+    vec3 jdir = normalize(dir + (tx * cos(ang) + ty * sin(ang)) * rad);
+    vec3 origin = wp.xyz + n * pc.params.y + jdir * pc.params.z;
 
     // cull mask 位 0 = 光传输遮挡者（不透明且 castShadow——与 CSM 施法者口径一致，
     // RayTracingScene.MASK_LIGHT_OCCLUDER；透明/castShadow=false 不投影）
@@ -46,7 +77,7 @@ void main() {
 
     rayQueryEXT query;
     rayQueryInitializeEXT(query, uTlas, gl_RayFlagsOpaqueEXT, CULL_LIGHT_OCCLUDER,
-            origin, 0.0, dir, pc.params.x);
+            origin, 0.0, jdir, pc.params.x);
     while (rayQueryProceedEXT(query)) {
     }
 
@@ -55,5 +86,5 @@ void main() {
     if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
         visibility = 0.0;
     }
-    imageStore(uVisibility, px, vec4(visibility));
+    imageStore(uVisibility, px, vec4(vec3(visibility), 1.0));
 }

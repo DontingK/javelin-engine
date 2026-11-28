@@ -9,9 +9,14 @@
 // 为什么共享一支着色器：GI 与反射的降噪数学完全同构（颜色图 + 世界位置/法线保边 +
 // 重投影累积），只有输入图不同——按 push 的 mode 分派，省一支 SPIR-V 与一套管线。
 //
-// 时域累积的重投影口径：历史像素 = 本帧世界位置用「上帧抖动后 viewProj」投回屏幕找到
-// （与 TaaPass 相反方向：TAA 找「上帧这个像素的表面」，这里找「本帧表面在上帧的位置」）。
+// 时域累积的重投影口径：历史像素 = 本帧世界位置用「上帧未抖动 viewProj」投回屏幕找到
+// （与 TaaPass 相反方向：TAA 找「上帧这个像素的表面」，这里找「本帧表面在上帧的位置」；
+// raw 图与 TAA 抖动无关，重投影用未抖动矩阵——抖动矩阵会让 uv 随相位摆动、disjoint
+// 间歇误判清零年龄，输出在累积与 raw 间跳动，2026-11-28 阴影边跳动实锤）。
 // 历史 alpha 通道存累积年龄，年龄自适应 α = 1/(age+1)：静帧渐近收敛、失效帧直出当前帧。
+// TAA 式 3×3 邻域钳制（2026-11-28）：混合结果钳进本帧 raw 的局部 min/max——移动帧误判
+// 通过的历史被拉回当前范围，拖影一两帧消散，且是垃圾历史自我循环的兜底；NaN/Inf 显式
+// 拦截（未定义显存静默穿透比较判据）。因钳制兜底，相机移动帧恢复累积（移动直出会闪烁）。
 //
 // ATrous 保边权与 ssao_blur 同源但加法线权：世界位置距离 + 法线夹角双拒绝，避免把
 // 掠射面/墙面反射跨几何糊到一起。深度容差按邻域世界位置步进自适应（斜面上不误拒）。
@@ -34,17 +39,24 @@ layout(binding = 3) uniform sampler2D uWorldPos;          // G-Buffer 世界位�
 layout(binding = 4) uniform sampler2D uNormal;            // G-Buffer 世界法线（RGBA16F）；temporal 段绑世界位置占位（不读）
 
 layout(push_constant) uniform PushBlock {
-    mat4 prevViewProj;   // 上帧抖动后 viewProj（本帧世界位置重投影找历史）
+    mat4 prevViewProj;   // 上帧未抖动 viewProj（本帧世界位置重投影找历史；RT raw 与抖动无关）
     vec4 params;         // x = mode（0 temporal / 1 atrous）/ y = 历史 valid（0 直出）
                          // z = atrous 步长（1 或 2，两迭代间隔开）/ w = 保留
 } pc;
 
 const int MODE_TEMPORAL = 0;
 const int MODE_ATROUS = 1;
+// MODE_COPY = 2：1:1 纹素拷贝（RT 阴影链专用——二值可见性不走 ATrous，temporal 后
+// 直接拷回消费图；原因见 RTShadowPass 注释）
+const int MODE_COPY = 2;
 
 // 时域累积混色上限：静帧历史权重渐近 1，但不真到 1（保留 1/64 当前帧修正，
 // 光源/材质改动不至于滞后一整屏）
 const float MIN_FEEDBACK = 1.0 / 64.0;
+// ATrous 位置容差上限（2026-11-28）：掠射面（地面/墙面）邻域世界跨度自适应会放大到
+// 米级——亮区沿表面糊进阴影区（RT 阴影实机实锤）。保留自适应下限应付斜面误拒，
+// 钳住上限保边界；辐射度图的光滑性改由 temporal 提供
+const float POS_TOL_MAX = 0.30;
 
 // 半分辨率像素 → 全分辨率 G-Buffer uv：对应纹素是 2p（取块内首纹素中心，NEAREST 点采）
 vec2 gUV(ivec2 p) { return (vec2(p) * 2.0 + 0.5) / vec2(textureSize(uWorldPos, 0)); }
@@ -78,8 +90,14 @@ void temporalAccumulate(ivec2 px, ivec2 size) {
 
     vec4 hist = texture(uIn2, uv);
     float age = hist.a;
+    // 垃圾历史保险丝：未定义显存的 age/rgb 可能是 NaN/Inf（resize 换代、首启）——NaN
+    // 静默穿透一切比较判据，混入后按 α 自我循环永不消散，必须显式拦截
+    if (isnan(age) || isinf(age) || any(isnan(hist.rgb)) || any(isinf(hist.rgb))) {
+        imageStore(uOut, px, vec4(cur.rgb, 1.0));
+        return;
+    }
     // 历史位置的世界位置离散度：重投影点采到的世界位置若与本像素差太远，
-    // 说明是遮挡边界/新入屏表面，历史不可信——直出当前帧（比色度钳制便宜且无闪烁）
+    // 说明是遮挡边界/新入屏表面，历史不可信——直出当前帧
     vec3 histPos = texture(uWorldPos, uv).xyz;
     bool disjoint = texture(uWorldPos, uv).w < 0.5
             || distance(histPos, wp.xyz) > 0.15;
@@ -91,6 +109,20 @@ void temporalAccumulate(ivec2 px, ivec2 size) {
     // 年龄自适应 α：新表面收敛快（α 大），静帧渐近收敛（α 小）
     float alpha = clamp(1.0 / (age + 1.0), MIN_FEEDBACK, 1.0);
     vec3 blended = mix(hist.rgb, cur.rgb, alpha);
+    // TAA 式 3×3 邻域钳制（2026-11-28，拖影根治）：混合结果钳进本帧 raw 的局部
+    // min/max——移动帧误判通过的历史被拉回当前范围，拖影一两帧内消散；静帧累积路径
+    // 里钳制是恒等操作，不损伤收敛。同时兜底「有限但离谱」的垃圾 rgb
+    vec3 mn = cur.rgb;
+    vec3 mx = cur.rgb;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), size - 1);
+            vec3 c = texelFetch(uIn, q, 0).rgb;
+            mn = min(mn, c);
+            mx = max(mx, c);
+        }
+    }
+    blended = clamp(blended, mn, mx);
     imageStore(uOut, px, vec4(blended, age + 1.0));
 }
 
@@ -106,10 +138,11 @@ void atrousFilter(ivec2 px, ivec2 size) {
     n = nlen > 1e-6 ? normalize(n) : vec3(0.0, 0.0, 1.0);
 
     int step = max(int(pc.params.z), 1);
-    // 深度容差自适应：中心邻一个步长内的世界位置跨度（斜面上自动放宽）
+    // 深度容差：中心邻一个步长内的世界位置跨度自适应（斜面上不误拒），钳上限防掠射面
+    // 米级过模糊（POS_TOL_MAX）
     ivec2 stepPx = clamp(px + ivec2(step, 0), ivec2(0), size - 1);
     vec3 wpStep = texture(uWorldPos, gUV(stepPx)).xyz;
-    float posTol = max(0.05, distance(wpStep, wp.xyz) * 1.5);
+    float posTol = min(max(0.05, distance(wpStep, wp.xyz) * 1.5), POS_TOL_MAX);
 
     vec3 sum = cur.rgb;
     float wsum = 1.0;
@@ -148,6 +181,8 @@ void main() {
     }
     if (int(pc.params.x) == MODE_TEMPORAL) {
         temporalAccumulate(px, size);
+    } else if (int(pc.params.x) == MODE_COPY) {
+        imageStore(uOut, px, texelFetch(uIn, px, 0));
     } else {
         atrousFilter(px, size);
     }

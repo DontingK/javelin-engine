@@ -843,14 +843,16 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 每视口光追阴影可见性图（P4-06 B5，半分辨率 R8_UNORM：1 = 可见 / 0 = 遮挡）。
+     * 每视口光追阴影可见性图（P4-06 B5，半分辨率 RGBA16F：r = 可见性，1 = 可见 / 0 = 遮挡）。
      *
      * <p>尺寸随交换链（半分辨率），与 gbuffer/depth 同模式惰性创建、resize 换绑。
-     * {@code rtShadowMode = 0} 时着色端不采样，但仍占位（set1 绑定完整性要求）。</p>
+     * {@code rtShadowMode = 0} 时着色端不采样，但仍占位（set1 绑定完整性要求）。
+     * 格式 R8 → RGBA16F（2026-11-28，REND-23-F）：光源锥内方向逐帧抖动后
+     * 接 B8 降噪链，时域累积把二值可见性平均成灰阶——阴影边缘抗锯齿。</p>
      */
     public Texture rtShadowFor(String cameraName) {
         return rtShadowTextures.computeIfAbsent(cameraName, n -> device.createTexture(
-                TextureDesc.texture2D(Format.R8_UNORM,
+                TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
                         Math.max(1, depthWidth / 2), Math.max(1, depthHeight / 2),
                         Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
     }
@@ -972,12 +974,15 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 上帧抖动后 viewProj（P4-06 B8：降噪 temporal 段重投影——本帧世界位置投回上帧屏幕找历史）。
-     * 与 {@link #taaPrevViewProj} 同源；相机未收集过返回 null。
+     * 上帧<b>未抖动</b> viewProj（P4-06 B8：降噪 temporal 段重投影——本帧世界位置投回
+     * 上帧屏幕找历史）。RT raw 图（阴影可见性/GI）由 G-Buffer 几何算出、与 TAA 抖动
+     * 无关；用抖动后矩阵会让重投影 uv 随 Halton 相位每帧摆动，disjoint 判据在掠射面
+     * 上间歇误判、年龄反复清零——输出在累积值与 raw 间跳动（2026-11-28 阴影边跳动
+     * 实锤）。相机未收集过返回 null。
      */
     public org.joml.Matrix4f rtPrevViewProjFor(String cameraName) {
         TaaHistory history = taaHistories.get(cameraName);
-        return history == null ? null : new org.joml.Matrix4f(history.prevJitteredViewProj);
+        return history == null ? null : new org.joml.Matrix4f(history.prevRawViewProj);
     }
 
     /** 本视口相机本帧是否在移动（P4-06 B8：移动帧历史判无效；口径与 TAA 同源） */
@@ -2295,6 +2300,8 @@ public final class RenderingSystem implements AutoCloseable {
         // 位姿判定先行：移动帧不抖动（thinTAA: disableOnCameraMove —— 移动中抖动只会被直出放大）
         boolean moved = isTaaCameraMoved(history, raw);
         history.cameraMoved = moved;
+        // RT 降噪重投影基准滚代（未抖动；RT raw 图由几何算出、与抖动无关，见 rtPrevViewProjFor）
+        history.prevRawViewProj.set(history.curRawViewProj);
         history.curRawViewProj.set(raw);
         // 本视口抗锯齿生效参数快照（TaaPass / SharpenPass 在 buildGraph 期按视口读）
         history.taaEnabled = cam.taaEnabled();
@@ -2677,8 +2684,10 @@ public final class RenderingSystem implements AutoCloseable {
         final Matrix4f prevJitteredViewProj = new Matrix4f();
         /** 本帧抖动后 viewProj（下一帧滚入 prev） */
         final Matrix4f curJitteredViewProj = new Matrix4f();
-        /** 未抖动 viewProj（上一帧）——相机位姿判据（thinTAA: 移动即丢历史、停抖） */
+        /** 未抖动 viewProj（上帧滚入前是本帧）——相机位姿判据（thinTAA: 移动即丢历史、停抖） */
         final Matrix4f curRawViewProj = new Matrix4f();
+        /** 未抖动 viewProj（上一帧，curRawViewProj 滚代）——RT 降噪 temporal 重投影基准（{@link #rtPrevViewProjFor}） */
+        final Matrix4f prevRawViewProj = new Matrix4f();
         /** 本帧相机是否在移动（块混合 = 直出当前帧） */
         boolean cameraMoved = true;
         /** 上一帧本视口的帧号（可用判据 = frameIndex - 1） */

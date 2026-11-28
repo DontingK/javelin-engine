@@ -18,6 +18,7 @@ import cn.donting.javelin.rhi.desc.DescriptorSetLayoutDesc;
 import cn.donting.javelin.rhi.desc.ShaderDesc;
 import cn.donting.javelin.rhi.types.DescriptorType;
 import cn.donting.javelin.rhi.types.ShaderStage;
+import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,7 +29,10 @@ import java.util.List;
 
 /**
  * 光追阴影可见性图 Pass（P4-06 B5）：半分辨率逐像素从 G-Buffer 世界位置沿主光方向求交，
- * 产出 R8 可见性图（1 = 受光 / 0 = 遮挡），供主渲染 shader 的 set1 binding12 采样。
+ * 产出可见性图（1 = 受光 / 0 = 遮挡），供主渲染 shader 的 set1 binding12 采样。
+ * REND-23-F（2026-11-28）：光源角半径锥内逐帧抖动射线方向（起点不动）+ 接 B8 降噪链
+ * （时域累积把二值边缘平均成灰阶过渡带）——阴影边缘抗锯齿。链尾是 copy 直出不过
+ * ATrous：保边位置容差按邻域跨度自适应，掠射面被放大到米级会把亮区糊进阴影区。
  *
  * <p><b>为什么用独立 compute 而不是把 rayQuery 塞进材质 shader</b>：材质 shader 保持 450，
  * 不必为光追整体升 460 / 加 extension；求交集中在 compute 里，半分辨率 + 后续降噪都有余量。
@@ -48,7 +52,9 @@ public final class RTShadowPass implements RenderPass {
 
     private static final String SHADER = "core/shadow/rtshadow.compute";
     private static final String PASS_NAME = "RTShadow";
-    /** push：vec4 lightDir + vec4 params（x=tMax / y=法线偏移 / z=光方向偏移） = 32B */
+    /** 降噪用途子键（历史/中转图族内区分阴影与 GI/反射） */
+    private static final String DENOISE_USAGE = "shadow";
+    /** push：vec4 lightDir + vec4 params（x=tMax / y=法线偏移 / z=光方向偏移 / w=帧序号） = 32B */
     private static final int PUSH_BYTES = 2 * 4 * Float.BYTES;
     private static final int WORKGROUP = 8;
     /** 起点沿世界法线抬升（世界单位）：防薄面/掠射自交 */
@@ -59,6 +65,8 @@ public final class RTShadowPass implements RenderPass {
     private final Device device;
     private final RenderingSystem renderingSystem;
     private final AssetManager assetManager;
+    /** 时域累积 + ATrous 共享降噪链（REND-23-F：阴影边缘抗锯齿；与 GI/反射同一实例） */
+    private final RTDenoiser denoiser;
 
     private DescriptorSetLayoutDesc setDesc;
     private DescriptorSetLayout setLayout;
@@ -72,16 +80,22 @@ public final class RTShadowPass implements RenderPass {
     private boolean emptyTlasWarned;
     /** 诊断日志节流计数器（每 120 次 build 打一条） */
     private int diagCounter;
+    /** 帧计数器（纹素足迹抖动相位；本 Pass 每帧 addToGraph 一次，可用作帧序号） */
+    private int frameCounter;
+    /** 本视口最近一次 temporal 进图的帧号（断档检测：首启/关档恢复/空 TLAS 帧后历史纹理是未定义内容） */
+    private final java.util.Map<String, Long> denoiseFrames = new java.util.HashMap<>();
     private final ByteBuffer push = ByteBuffer.allocateDirect(PUSH_BYTES)
             .order(ByteOrder.LITTLE_ENDIAN);
 
-    public RTShadowPass(Device device, RenderingSystem renderingSystem, AssetManager assetManager) {
+    public RTShadowPass(Device device, RenderingSystem renderingSystem, AssetManager assetManager,
+                        RTDenoiser denoiser) {
         if (device == null || renderingSystem == null) {
             throw new IllegalArgumentException("device / renderingSystem must not be null");
         }
         this.device = device;
         this.renderingSystem = renderingSystem;
         this.assetManager = assetManager;
+        this.denoiser = denoiser;
     }
 
     @Override
@@ -120,6 +134,24 @@ public final class RTShadowPass implements RenderPass {
         Vector3f dir = new Vector3f(sun).negate().normalize();
         int width = visibility.desc().width();
         int height = visibility.desc().height();
+        int frame = frameCounter++;
+
+        // B8 降噪链（REND-23-F，与 GI/反射同锚点不同尾段）：可见性图只作 raw；temporal 写
+        // 另一代历史，尾部 copy 直出拷回本帧可见性图（着色端继续只认 rtShadowFor，不走
+        // ATrous）。方向锥内抖动（shader 内）提供方差，时域累积把二值边缘平均成灰阶过渡带
+        boolean denoise = denoiser != null && denoiser.ready() && !RTDenoiser.BYPASS;
+        Matrix4f prevViewProj = null;
+        boolean historyValid = false;
+        if (denoise) {
+            prevViewProj = renderingSystem.rtPrevViewProjFor(viewName);
+            // 相机移动恢复累积（B8 前置①第二次回摆，2026-11-28）：移动作废会让转动帧
+            // 直出 raw 闪烁；拖影改由着色器侧 TAA 式 3×3 邻域钳制治理（误判通过的历史
+            // 被钳回当前局部范围，一两帧消散）。断帧/换代/prevViewProj 缺失/断档直出
+            historyValid = prevViewProj != null
+                    && renderingSystem.rtPrevFrameFor(viewName) == ctx.frame().frameIndex() - 1
+                    && denoiseFrames.getOrDefault(viewName, Long.MIN_VALUE)
+                            == ctx.frame().frameIndex() - 1;
+        }
 
         graph.addComputePass(viewName + ":" + PASS_NAME, pass -> {
             pass.setPipeline(pipeline);
@@ -148,7 +180,7 @@ public final class RTShadowPass implements RenderPass {
                 push.clear();
                 push.putFloat(dir.x).putFloat(dir.y).putFloat(dir.z).putFloat(0.0f);
                 push.putFloat(RenderingSystem.RT_SHADOW_MAX_DISTANCE)
-                        .putFloat(NORMAL_BIAS).putFloat(DIRECTION_BIAS).putFloat(0.0f);
+                        .putFloat(NORMAL_BIAS).putFloat(DIRECTION_BIAS).putFloat(frame);
                 push.flip();
                 cmd.pushConstants(0, push);
                 cmd.dispatch((width + WORKGROUP - 1) / WORKGROUP,
@@ -157,6 +189,28 @@ public final class RTShadowPass implements RenderPass {
                 renderingSystem.markRtShadowApplied(renderingSystem.rtShadowMode());
             });
         });
+        if (!denoise) {
+            return;   // 降噪链未就绪（着色器缺失）：可见性图即最终图（逐帧二值，边缘有锯齿）
+        }
+        // temporal：raw + 上帧历史 → 新历史（写另一代）；读代随帧奇偶交替（ping-pong 必须交替）
+        Texture histRead = renderingSystem.rtDenoiseHistFor(
+                viewName, DENOISE_USAGE, (int) (ctx.frame().frameIndex() % 2));
+        Texture histWrite = renderingSystem.rtDenoiseHistOtherFor(histRead);
+        if (histWrite == null) {
+            return;   // ping-pong 另一代缺失（不应发生——创建即两代）：退直出
+        }
+        denoiser.addTemporalPass(viewName + "#shT", graph,
+                viewName + ":" + PASS_NAME + ":Temporal",
+                visibility, histRead, worldPos, prevViewProj, historyValid);
+        denoiseFrames.put(viewName, ctx.frame().frameIndex());
+        // temporal 输出 1:1 拷回可见性图（着色端消费点），不走 ATrous：二值可见性的
+        // 保边位置容差按邻域世界位置跨度自适应，掠射面（地面/墙面）被放大到米级——
+        // 亮区沿表面糊进阴影区（2026-11-28 实机：盒内整体过亮、阴影被洗掉，
+        // bypass/纯 CSM 均正常，实锤在 ATrous 段）。时域累积的锥内抖动本身已平均出
+        // 灰阶半影，空间模糊对二值边界有害。
+        denoiser.addCopyPass(viewName + "#shC", graph,
+                viewName + ":" + PASS_NAME + ":Copy",
+                histWrite, visibility, worldPos);
     }
 
     private boolean ensurePipeline() {
