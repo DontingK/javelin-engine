@@ -1,0 +1,51 @@
+// Lumen mip 生成（U0 / P-A=B）：把宿主纹理 mipN-1 降采样写进 mipN。
+//
+// 形态：单级单 dispatch——调用方（MipDownsampler）逐级建 per-mip 视图（baseMipLevel 各取
+// 一级），本级：binding0 = 上一级采样视图（LINEAR 采样）、binding1 = 本级 storage 视图。
+// 全链在 RenderGraph compute Pass 内逐级追加，级间屏障由图执行器按「storage 写 → 采样读」
+// 声明自动插入（同 rtdenoise 链口径）。
+//
+// 滤波：13-tap 三角核（Jimenez MXAO 式）——中心 4 权 + 一环 8 权 ×0.5 + 二环十字 4 权 ×0.25，
+// 归一化后即 [1 2 1]⊗[1 2 1] 的近似。相比 box 4 tap，HDR 高亮（emissive）下离群值权重
+// 更聚中心，mip 链不会把单点亮源摊成大块亮斑（FinalLighting 是辐亮度量，火萤效应在
+// 粗 mip 上被锥采样放大）。尺寸奇数边沿用 GL 规范的 clamp 行为（越界 texel 中心采到边界）。
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// 上一级视图（LINEAR 采样；归一化 uv 采样，坐标按本级 texel ×2 落上一级）
+layout(binding = 0) uniform sampler2D uSrc;
+// 本级 storage 视图（写出口）
+layout(binding = 1, rgba16f) uniform image2D uDst;
+
+// 格式限定符说明：本着色器按 rgba16f 写（atlas 光照图档位）。U3 若需别的格式（如
+// R11G11B10），由 MipDownsampler 在管线侧按宿主格式分派同构变体——U0 骨架先单格式。
+
+void main() {
+    ivec2 size = imageSize(uDst);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+    // 本级 texel 中心 → 上一级归一化 uv（上一级尺寸 = 本级 ×2，中心对齐）
+    vec2 srcSize = vec2(textureSize(uSrc, 0));
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    // 13-tap 三角核：一环步长 = 1 上一级 texel（本级半分辨率下一环即相邻采样）
+    vec2 texel = 1.0 / srcSize;
+    vec3 sum = texture(uSrc, uv).rgb * 4.0;
+    sum += (texture(uSrc, uv + vec2( texel.x, 0.0)).rgb
+          + texture(uSrc, uv + vec2(-texel.x, 0.0)).rgb
+          + texture(uSrc, uv + vec2(0.0,  texel.y)).rgb
+          + texture(uSrc, uv + vec2(0.0, -texel.y)).rgb) * 2.0;
+    sum += (texture(uSrc, uv + vec2( texel.x,  texel.y)).rgb
+          + texture(uSrc, uv + vec2(-texel.x,  texel.y)).rgb
+          + texture(uSrc, uv + vec2( texel.x, -texel.y)).rgb
+          + texture(uSrc, uv + vec2(-texel.x, -texel.y)).rgb);
+    sum += (texture(uSrc, uv + vec2( texel.x * 2.0, 0.0)).rgb
+          + texture(uSrc, uv + vec2(-texel.x * 2.0, 0.0)).rgb
+          + texture(uSrc, uv + vec2(0.0,  texel.y * 2.0)).rgb
+          + texture(uSrc, uv + vec2(0.0, -texel.y * 2.0)).rgb) * 0.5;
+    // 权重和 = 4 + 4×2 + 4×1 + 4×0.5 = 20
+    imageStore(uDst, px, vec4(sum / 20.0, 1.0));
+}

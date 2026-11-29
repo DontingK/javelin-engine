@@ -28,6 +28,8 @@ public final class DescriptorUpdate {
     private final Texture texture;
     private final Sampler sampler;
     private final Tlas tlas;
+    /** 子区间视图（Lumen U0）：非 null 时绑定句柄取 view.handle() 而非 texture 默认视图 */
+    private final TextureView view;
 
     private DescriptorUpdate(Type type, int binding, int arrayElement,
                              Buffer buffer, long offset, long range,
@@ -38,6 +40,12 @@ public final class DescriptorUpdate {
     private DescriptorUpdate(Type type, int binding, int arrayElement,
                              Buffer buffer, long offset, long range,
                              Texture texture, Sampler sampler, Tlas tlas) {
+        this(type, binding, arrayElement, buffer, offset, range, texture, sampler, tlas, null);
+    }
+
+    private DescriptorUpdate(Type type, int binding, int arrayElement,
+                             Buffer buffer, long offset, long range,
+                             Texture texture, Sampler sampler, Tlas tlas, TextureView view) {
         this.type = type;
         this.binding = binding;
         this.arrayElement = arrayElement;
@@ -47,6 +55,7 @@ public final class DescriptorUpdate {
         this.texture = texture;
         this.sampler = sampler;
         this.tlas = tlas;
+        this.view = view;
     }
 
     public static DescriptorUpdate uniformBuffer(int binding, Buffer buffer, long offset, long range) {
@@ -75,7 +84,31 @@ public final class DescriptorUpdate {
         if (texture == null) {
             throw new IllegalArgumentException("Storage texture must not be null");
         }
-        return new DescriptorUpdate(Type.STORAGE_TEXTURE, binding, 0, null, 0, 0, texture, null);
+        return new DescriptorUpdate(Type.STORAGE_TEXTURE, binding, 0, null, 0, 0, texture, null, null);
+    }
+
+    /**
+     * 存储纹理视图绑定（Lumen U0 / P-A=B）：与 {@link #storageTexture(int, Texture)} 同，
+     * 但绑定的 VkImageView 是宿主纹理的 mip/layer 子区间视图（per-mip 写入用）。
+     * 视图归调用方持有与释放；布局口径同 {@link #storageTexture}（GENERAL + STORAGE usage）。
+     */
+    public static DescriptorUpdate storageTextureView(int binding, TextureView view) {
+        if (view == null) {
+            throw new IllegalArgumentException("Storage texture view must not be null");
+        }
+        return new DescriptorUpdate(Type.STORAGE_TEXTURE, binding, 0, null, 0, 0,
+                view.ownerTexture(), null, null, view);
+    }
+
+    /**
+     * 采样纹理视图绑定（Lumen U0）：绑定的 VkImageView 是宿主纹理的子区间视图（按 mip 读）。
+     */
+    public static DescriptorUpdate sampledTextureView(int binding, TextureView view, Sampler sampler) {
+        if (view == null) {
+            throw new IllegalArgumentException("Sampled texture view must not be null");
+        }
+        return new DescriptorUpdate(Type.SAMPLED_TEXTURE, binding, 0, null, 0, 0,
+                view.ownerTexture(), sampler, null, view);
     }
 
     /**
@@ -115,4 +148,6 @@ public final class DescriptorUpdate {
     public Texture texture() { return texture; }
     public Sampler sampler() { return sampler; }
     public Tlas tlas() { return tlas; }
+    /** 子区间视图（无视图绑定时 null） */
+    public TextureView view() { return view; }
 }

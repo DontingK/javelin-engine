@@ -119,6 +119,23 @@ final class VulkanTexture implements Texture {
         return memoryHandle;
     }
 
+    /** 包内可见：子区间视图（{@link VulkanTextureView}）取宿主 image 句柄 */
+    long imageHandle() {
+        return imageHandle;
+    }
+
+    /** 包内可见：子区间视图的 VkImageViewType 映射（与 {@link #ensureView()} 默认视图同源） */
+    static int viewTypeOf(cn.donting.javelin.rhi.types.TextureType type) {
+        return switch (type) {
+            case TYPE_1D -> VK_IMAGE_VIEW_TYPE_1D;
+            case TYPE_2D -> VK_IMAGE_VIEW_TYPE_2D;
+            case TYPE_2D_ARRAY -> VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            case TYPE_3D -> VK_IMAGE_VIEW_TYPE_3D;
+            case CUBE -> VK_IMAGE_VIEW_TYPE_CUBE;
+            case CUBE_ARRAY -> VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        };
+    }
+
     /** 当前图像布局（包内可见：图执行器做屏障冗余消除、pipelineBarrier 回写） */
     TextureLayout layout() {
         return layout;
@@ -174,7 +191,7 @@ final class VulkanTexture implements Texture {
         }
     }
 
-    private static int aspectMaskOf(Format format) {
+    static int aspectMaskOf(Format format) {
         return switch (format) {
             case D16_UNORM, D32_SFLOAT -> VK_IMAGE_ASPECT_DEPTH_BIT;
             case D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT -> VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;

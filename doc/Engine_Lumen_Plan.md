@@ -268,7 +268,7 @@ UE 的实际做法（审校勘误，此前误写为「6 轴投影近似」）：
 
 - 构建：每 mesh 建一次 CPU BVH（三角形，JOML 求交）→ 6 个轴对齐方向各建一张 card 网格 → 每 texel 中心沿轴法线打射线（起步 1 主 + 4 抖动取覆盖平均；UE 是 32 条，起步精度低一档、注明差距，验收后视覆盖率追加）→ 命中记覆盖/深度/法线，未命中记空洞；覆盖率低于阈值的 card 丢弃。
 - card 分辨率是**运行期 LOD**（审校勘误，此前误写为固定密度）：UE 按距离 1/√D 衰减（`CardTexelDensityScale=100` texels/unit × 衰减，上限 cap `CardMaxTexelDensity=0.2`）、单 card 上限 512 texel——我们起步可用固定密度（demo 场景尺度小），但 U1 页分配器必须预留「同 card 多分辨率页共存」的口径。
-- 落地：结果随 mesh 资产导出（**新资产类型 `.cards`，走导入器 → Library 产物**，红线 17：运行期只读产物，不读源）。
+- 落地（**P-E 改判 C，2026-11-29 用户拍板**）：**cards 作为 `Mesh` 字段**——导入器 `.smesh` 导入期算好、随 Library 产物序列化落盘（红线 17 天然合规：运行期经 `AssetManager.loadGuid` 装载 Mesh 即得）；`Mesh.recalculateCards()` 显式重算（运行时改内存实例，持久化走「保存 → 写回源 → 重导」；先例 = `recalculateNormals()`/`blas()` 缓存字段）；构建失败置 null 不阻断导入，`cards()` 返回 null 即消费侧 hit lighting 回退（getter 不惰性算——重算是显式动作，不藏进读取路径）。**序列化面 = card 列表（≤12 张 OBB+分辨率+标志，~KB 级）**——texel 级深度/反照率是运行期 Card Capture（U2）现画的，不进资产。原 `.cards` 独立资产方案作废（UE 实际也是内嵌 mesh 数据，非独立资产）。
 - 预算：卡片数按 mesh 复杂度定上限（UE 默认 12/mesh，我们起步同档），大网格按子网格切。
 - 已知边界：薄板/植被/镂空覆盖率低 → 该 mesh 的命中回退 hit lighting（9.6）。
 
@@ -276,8 +276,8 @@ UE 的实际做法（审校勘误，此前误写为「6 轴投影近似」）：
 
 | 阶段 | 内容 | 验收判据 |
 |------|------|----------|
-| **U0 底座（P-G 瘦身版）** | CPU BVH + 射线测试件；mip downsample pass 骨架（per-mip 视图写入）——**反馈回读接线推迟**（见 §9.8 P-G） | 单测：BVH 与暴力求交结果一致；mip 各级内容正确 |
-| **U1 卡片** | `.cards` 资产 + 导入链（伴生自动构建 + 命令兜底，P-E）；虚拟页表 + 物理 atlas 分配器（CPU 分配、页内 sub-page bin 子分配、距离 bucket 淘汰；**同 card 多分辨率页不做**，P-F） | 直显（dbg 族，见 §9.8）：Cornell 盒**六面 + 内壁**都有 card；无空洞、无错位 |
+| **U0 底座（P-G 瘦身版；2026-11-29 已落码——BVH 单测 5/5 全绿、mipdown.compute 过 glslc）** | CPU BVH + 射线测试件；mip downsample pass 骨架（per-mip 视图写入，RHI 新增 `TextureView`/`Device.createTextureView`/`DescriptorUpdate.storageTextureView·sampledTextureView` 通路）；反馈回读接线推迟（见 §9.8 P-G） | 单测：BVH 与暴力求交结果一致 ✅（`TriangleBvhTest` 5/5，含 20 轮随机网格×200 射线全等）；mip 各级内容正确（**待实机**——`MipDownsampler` 骨架已备，U3 供给链挂链后随批验收） |
+| **U1 卡片** | `Mesh.cards` 字段 + 导入期构建（P-E=C）+ `Mesh.recalculateCards()`；虚拟页表 + 物理 atlas 分配器（CPU 分配、页内 sub-page bin 子分配、距离 bucket 淘汰；**同 card 多分辨率页不做**，P-F） | 直显（dbg 族，见 §9.8）：Cornell 盒**六面 + 内壁**都有 card；无空洞、无错位 |
 | **U2 捕获** | Card Capture（正交投影 3 MRT + 深度 → 捕获 atlas → copy 进物理页）；300 页/帧 + 12.5% 材质刷新配额；**Unlit 材质捕获特例**（§9.8-U2）；全分辨率一次捕获、无距离 LOD（P-F） | 直显 atlas：albedo/normal/depth/emissive 与场景一致；页无空洞；改材质后 12.5% 配额能刷到 |
 | **U3 供给光照** | 直接光（tile 8 灯两级列表 + 光衰减 mask + RT 追线 ShadowMaskTiles + tile-灯一致位图降采样 + wave 全同短路；texel 预算/32 + 16 桶优先级）；Radiosity（探针间距 4 texel、半球 16 线 + 2-band SH + 读上轮 FinalLighting；texel 预算/64；**miss 回退首版走 `giSkySetting` 常量**，§9.8-U3）；FinalLighting 合成（(D+I)×albedo/π+emissive）+ P-A 选级 | **直显 FinalLightingAtlas：红/蓝墙 bleeding 已存在缓存里**（此时还没接收集器——这条验收最关键，证明供给链自洽） |
 | **U4 命中改采样** | 命中 → 采样 FinalLightingAtlas（四件套：越界/锥宽选级/投影角/深度拒绝）；GI 与反射同源；代理表退为 hit lighting 档 | Cornell 场景 GI **无雪花**（不靠时域）；反射正确；RenderDoc 可查采样级别 |
@@ -334,7 +334,7 @@ UE 本身就有 **Hit Lighting 档**（硬件光追命中后现场取材质、�
 
 | 号 | 问题 | 拍板 | 理由 |
 |----|------|------|------|
-| **P-E** | `.cards` 构建触发 | **A. 伴生自动 + 命令兜底**：`.smesh` 导入时自动伴生构建（CPU BVH → card 网格 → 随 Library 产物落 `.cards`），`tools.cardsRebuild` 命令兜底（先例 = `tools.voxelAoRebuild`）；构建失败不阻断导入（card 缺失命中走 hit lighting，§9.6 正常域） | 与 UE「cook 期随 mesh 建」同语义；红线 17 合规（构建读 Library 产物、运行期只读产物）；纯手动方案（B）漏建即静默回退，不显性 |
+| **P-E** | card 载体与构建触发 | **C. `Mesh` 字段（2026-11-29 用户拍板改判，原 A `.cards` 独立资产作废）**：导入器 `.smesh` 导入期算好、随 Library 产物序列化；`Mesh.recalculateCards()` 显式重算（运行时 = 改内存实例；getter 不惰性算，null 即 hit lighting 回退）；构建失败不阻断导入 | 更贴 UE（cards 本就内嵌 mesh 数据，无独立资产）；引擎先例 `recalculateNormals()`/`blas()`；序列化面仅 ~KB 级 card 列表（texel 内容归 U2 运行期捕获）；零新资产类型/导入器/meta 纪律面 |
 | **P-F** | 捕获分辨率 LOD | **A. 砍掉**：card 按 mesh 最大轴 extents 定一次分辨率（上限 512），运行期**永不换代**；粗级全靠 P-A=B 的 atlas mip 链采样。UE 的距离 1/√D 衰减 + 多分辨率页共存整层不做 | P-A 选 B 送的简化——页表只剩「card → 页」一层映射，无换代失效；2048² atlas 全驻留无压力。大场景（页 >32×32）回头再评估，届时是优化不是架构 |
 | **P-G** | 反馈流送链 | **A. 整链推迟**：`TextureReadbackRing` 接线移出 U0；U1~U5 全走「全驻留 + 距离 bucket 淘汰」，页满才评估反馈（U6 之后） | 审校实锤 UE 反馈驱动页分配只给反射/可视化用，GI 探针默认全驻留档（`AlwaysResidentPagesWithoutFeedback`）；U0 从三件瘦成「BVH 单测 + mip downsample 骨架」两件，开工面最小 |
 

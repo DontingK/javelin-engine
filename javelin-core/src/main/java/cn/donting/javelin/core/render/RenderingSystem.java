@@ -875,12 +875,7 @@ public final class RenderingSystem implements AutoCloseable {
                         Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
     }
 
-    /** 光追 GI 采样器（set1 binding13 消费；LINEAR + CLAMP，半分辨率上采样） */
-    public Sampler rtgiSampler() {
-        return rtgiSampler;
-    }
-
-    /** 光追 GI 采样器（set1 binding13 消费；LINEAR + CLAMP） */
+    /** 光追 GI 采样器（set1 binding13 消费契约槽 + MipDownsampler 上级采样复用；LINEAR + CLAMP） */
     public Sampler rtgiSampler() {
         return rtgiSampler;
     }

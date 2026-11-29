@@ -20,6 +20,13 @@ public interface Device extends GPUResource {
     Sampler createSampler(SamplerDesc desc);
 
     /**
+     * 创建纹理视图（Lumen U0 / P-A=B）：宿主纹理的 mip/layer 子区间视图。
+     * 区间越界（baseMipLevel+levelCount 超宿主 mipLevels 等）创建期抛错；
+     * 视图句柄归宿宿主纹理持有，dispose 只释放视图。
+     */
+    TextureView createTextureView(Texture owner, TextureViewDesc viewDesc);
+
+    /**
      * 查询某像素格式在本设备上的能力（RHI-15，2026-11-21）：
      * 数据源 = {@code vkGetPhysicalDeviceFormatProperties} 的 optimalTilingFeatures，按格式缓存。
      * 纹理/管线创建期已按 usage 自动校验，此方法供诊断与可选用例（如按机型选档）。

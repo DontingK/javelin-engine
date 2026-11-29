@@ -262,6 +262,19 @@ final class VulkanDevice implements Device {
         return texture;
     }
 
+    /** 纹理子区间视图（Lumen U0 / P-A=B）：宿主必须是本设备的 VulkanTexture（包内类型） */
+    @Override
+    public TextureView createTextureView(Texture owner, TextureViewDesc viewDesc) {
+        checkDisposed();
+        if (owner == null || viewDesc == null) {
+            throw new IllegalArgumentException("owner / viewDesc must not be null");
+        }
+        if (!(owner instanceof VulkanTexture vkOwner)) {
+            throw new IllegalArgumentException("TextureView 宿主须为本设备纹理, got: " + owner.getClass().getName());
+        }
+        return new VulkanTextureView(this, vkOwner, viewDesc);
+    }
+
     /** 格式能力查询（RHI-15）：转物理设备的缓存表 */
     @Override
     public FormatSupport formatSupport(Format format) {

@@ -51,8 +51,10 @@ final class VulkanDescriptorSet implements DescriptorSet {
                         write.pBufferInfo(bufInfo);
                     }
                     case SAMPLED_TEXTURE, STORAGE_TEXTURE -> {
-                        // 描述符要的是 VkImageView（Texture.handle() 是 VkImage，须经 ensureView 取默认视图）
-                        long imageView = update.texture() instanceof VulkanTexture vkTex
+                        // 描述符要的是 VkImageView（Texture.handle() 是 VkImage，须经 ensureView 取默认视图；
+                        // 子区间视图（Lumen U0）非空时直接取视图句柄——宿主纹理仅作生命周期引用）
+                        long imageView = update.view() != null ? update.view().handle()
+                                : update.texture() instanceof VulkanTexture vkTex
                                 ? vkTex.ensureView()
                                 : update.texture().handle();
                         VkDescriptorImageInfo.Buffer imgInfo = VkDescriptorImageInfo.calloc(1, stack);
