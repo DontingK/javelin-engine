@@ -898,12 +898,17 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 每视口 GI 辐照度缓存（Lumen-lite）：1/16 分辨率 RGBA16F ping-pong 代。
+     * 每视口 GI 辐照度缓存（Lumen-lite）：1/8 分辨率 RGBA16F ping-pong 代。
      *
-     * <p>时序累积只在低分格子上维护——一个格子覆盖 16×16 全分辨率像素，相邻像素共享
-     * 同一格值 ⇒ 累积漂移在空间上同步，不再呈现「各自漂移的邻居拼成流动纹理」
-     * （Vulkan_Pitfalls #63）。像素值由格值双线性插值（{@link #rtgiSampler} LINEAR）得到，
-     * 分辨率关系比 GI 半分辨率图低 8 倍。</p>
+     * <p>时序累积只在低分格子上维护——相邻像素共享同一格值 ⇒ 累积漂移在空间上同步，
+     * 不再呈现「各自漂移的邻居拼成流动纹理」（Vulkan_Pitfalls #63）。像素值由格值
+     * 双线性插值（{@link #rtgiSampler} LINEAR）得到。</p>
+     *
+     * <p>1/16 → 1/8（2026-11-29 随验修）：1/16 的格 = 半分 8×8 像素，emissive 高亮下
+     * 格均值方差固化成 16×16 全分块噪、ATrous 支撑面跨不动（「好多噪点」实锤）；降档
+     * 后块 = 半分 4×4，ATrous step 1/2 直接盖过。格内聚合点数不变——shader 的
+     * ratio 随尺寸自适应（4），st=ratio/4=1 → 4×4 全采样 16 点。共享状态尺度仍有
+     * 8 全分像素，#63 的漂移同步机制保留。</p>
      *
      * @param cameraName 视口名
      * @param index      ping-pong 代（0/1，调用方按帧奇偶交替）
@@ -911,7 +916,7 @@ public final class RenderingSystem implements AutoCloseable {
     public Texture rtgiLowFor(String cameraName, int index) {
         return rtgiLowTextures.computeIfAbsent(cameraName + "#" + index,
                 n -> device.createTexture(TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
-                        Math.max(1, depthWidth / 16), Math.max(1, depthHeight / 16),
+                        Math.max(1, depthWidth / 8), Math.max(1, depthHeight / 8),
                         Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
     }
 

@@ -97,6 +97,16 @@ public final class RTGIPass implements RenderPass {
     private static final boolean GI_LOW_CACHE = cn.donting.javelin.core.LaunchArgs
             .getBoolean("giLowCache", true);
 
+    /**
+     * GI 时域混合地板 α（{@code --giFeedback=N} 调分母，缺省 16）。恒地板（2026-11-29
+     * 三验修）：不再按相机动静分档（移动 1/32、静止 1/33）——慢混合在纯 GI 工况（关直接光）
+     * 下即肉眼拖影、emissive 噪点收敛上百帧（bypass 实测无拖影坐实时域有罪）；恒 1/16 把
+     * 拖影/爬升常数钉在 ~16 帧，方差压制交低分格聚合 + 3 迭代 ATrous（空间面
+     * {@code --rtNoTemporal} 实测有效）。
+     */
+    private static final float GI_FEEDBACK_FLOOR = 1.0f / Math.max(2,
+            Integer.parseInt(cn.donting.javelin.core.LaunchArgs.get("giFeedback", "16")));
+
     private final Device device;
     private final RenderingSystem renderingSystem;
     private final AssetManager assetManager;
@@ -248,24 +258,31 @@ public final class RTGIPass implements RenderPass {
         // 自身：每像素独立随机游走，邻居不同步 ⇒ 拼成流动纹理。把状态降到 1/16 格子上，
         // 相邻像素读同一格（双线性插值），漂移必然同步（Pitfalls #63）。per-pixel 路径
         // 保留给 --giLowCache=false 与染色诊断
-        float minFeedback = renderingSystem.rtCameraMoved(viewName)
-                ? 1.0f / 32.0f : 0.0f;
+        float minFeedback = GI_FEEDBACK_FLOOR;
         renderingSystem.rtPrevJitterFor(viewName, prevJitterTmp);
         Texture atrousIn = gi;
-        int atrousIterations = 1;   // 低分缓存已平滑，ATrous 只做一步边缘精修
+        // 3 迭代（2026-11-29 随验修 1→3）：emissive 高亮下低分格的均值方差成块噪，
+        // 1 迭代（step 1/2，支撑 ±4 半分）盖不过格块；3 迭代（step 1/2/4，±8）配合
+        // 1/8 降档格块（半分 4×4）跨块平滑。保边权（世界位置 + 法线）守几何边界
+        int atrousIterations = 3;
         if (GI_LOW_CACHE && !RTDenoiser.DEBUG_STATE) {
+            // --rtNoTemporal 同关低分缓存的时域（开关缺口修复，2026-11-29 实测暴露：
+            // 原只关 per-pixel 路径，低分累积照跑 → NoTemporal 仍拖影）。关掉后
+            // LowAccum 的 historyValid 位为 false → 直出格均值，链变「格聚合 + ATrous」
+            // 纯空间形态
+            boolean lowHistoryValid = historyValid && RTDenoiser.temporalEnabled();
             int phase = (int) (ctx.frame().frameIndex() % 2);
             Texture lowRead = renderingSystem.rtgiLowFor(viewName, phase);
             Texture lowWrite = renderingSystem.rtgiLowFor(viewName, 1 - phase);
             if (ctx.frame().frameIndex() <= 8) {
                 log.info("GI 低分缓存诊断: 视口[{}] frame={} historyValid={} prevVP={} "
                                 + "lowSize={}x{} minFeedback={}",
-                        viewName, ctx.frame().frameIndex(), historyValid, prevViewProj != null,
+                        viewName, ctx.frame().frameIndex(), lowHistoryValid, prevViewProj != null,
                         lowRead.desc().width(), lowRead.desc().height(), minFeedback);
             }
             denoiser.addLowAccumPass(viewName + "#giL", graph,
                     viewName + ":" + PASS_NAME + ":LowAccum",
-                    gi, lowWrite, lowRead, worldPos, normal, prevViewProj, historyValid,
+                    gi, lowWrite, lowRead, worldPos, normal, prevViewProj, lowHistoryValid,
                     prevJitterTmp[0], prevJitterTmp[1], minFeedback);
             denoiser.addLowUpsamplePass(viewName + "#giU", graph,
                     viewName + ":" + PASS_NAME + ":LowUp",

@@ -44,6 +44,7 @@ layout(buffer_reference, std430) buffer VertexBlock {
 struct MaterialProxy {
     vec4 baseColor;      // rgb = 常量反照率（无 _Color 属性回退 0.5 灰），a = 有效标志
     vec4 shading;        // x = 粗糙度，y = 金属度，zw 预留（L2a；GI 无消费）
+    vec4 emissive;       // rgb = 自发光颜色×强度（L3，无 _EmissiveColor 属性 = 黑不发光），a 预留
     uvec2 vertexAddr;    // 顶点缓冲 buffer_reference 地址（低/高 32 位）
     uvec2 indexAddr;     // 索引缓冲 buffer_reference 地址（UINT32，与 BLAS 同口径）
     uvec4 meta;          // x = stride（字节）y = NORMAL 偏移 z = UV0 偏移 w = flags
@@ -210,8 +211,9 @@ void main() {
             float ndl = max(0.0, dot(hitNormal, lightDir.xyz));
             vec3 hitColor = sunRadiance.rgb * sunRadiance.w * ndl * sunVis
                           + ambientRadiance.rgb;
-            // 入射余弦：双面命中兼容（back face 取绝对值，盒类薄壁不黑）
-            radiance += hitColor * proxy.baseColor.rgb
+            // 入射余弦：双面命中兼容（back face 取绝对值，盒类薄壁不黑）。
+            // L3 自发光：Lambert 发光体 radiance 与入射方向无关，不乘 albedo、只吃接收余弦
+            radiance += (hitColor * proxy.baseColor.rgb + proxy.emissive.rgb)
                       * abs(dot(hitNormal, dir));
             hitDistSum += hitT;
             hitCount++;

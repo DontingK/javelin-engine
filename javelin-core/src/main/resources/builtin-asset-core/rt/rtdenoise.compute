@@ -192,11 +192,15 @@ void temporalAccumulate(ivec2 px, ivec2 size) {
         return;
     }
 
-    // 年龄自适应 α：新表面收敛快（α 大），静帧渐近收敛（α 小到无地板）。
+    // 年龄自适应 α：新表面收敛快（α 大），静帧渐近收敛（α 小）。
     // 地板按相机运动状态取：静止 ≈ 无地板（真正收敛、噪声持续下降）；移动 1/32
-    // （快速跟上、不拖影，误差由下面的邻域钳制兜底）
+    // （快速跟上、不拖影，误差由下面的邻域钳制兜底）。
+    // age 上限 32（2026-11-29 随验修）：失效判据只覆盖相机运动，物体自身移动（拖发光球）
+    // 无逐物体判据——age 无上限时旧值按 1/age 速率消散，拖尾实测秒级；cap 把 α 地板
+    // 钉在 1/33，拖尾与爬升都压到约半秒。代价 = 静止噪声不再无限下降（低分格聚合上百
+    // 样本，无感）。逐物体精准失效归 P4-12 运动矢量。
     float minFeedback = clamp(pc.prevJitter.z, 0.0, 1.0);
-    float alpha = clamp(1.0 / (age + 1.0), minFeedback, 1.0);
+    float alpha = clamp(1.0 / (min(age, 32.0) + 1.0), minFeedback, 1.0);
     vec3 blended = mix(hist.rgb, curCol, alpha);
     // 3×3 邻域方差钳制（2026-11-28 三修，取代 min/max 钳制）：min/max 范围会被
     // firefly 离群值（暗区少量射线打到亮面产生的高亮点）撑到失效——暗部钳不住，
@@ -310,8 +314,9 @@ void lowAccumulate(ivec2 lx, ivec2 lsize) {
         return;
     }
     // 低分格子本已聚合数十个像素，误容进来的历史影响很小，不再做逐像素位置的严格判据
-    // （那需要逐格的世界位置历史，收益不抵成本）；相机移动由 minFeedback 兜住响应速度
-    float alpha = clamp(1.0 / (hist.a + 1.0), clamp(pc.prevJitter.z, 0.0, 1.0), 1.0);
+    // （那需要逐格的世界位置历史，收益不抵成本）；相机移动由 minFeedback 兜住响应速度。
+    // age 上限 32 与 temporalAccumulate 同口径（物体移动拖尾秒级 → 压到约半秒，详见其注释）
+    float alpha = clamp(1.0 / (min(hist.a, 32.0) + 1.0), clamp(pc.prevJitter.z, 0.0, 1.0), 1.0);
     vec3 blended = mix(hist.rgb, cur, alpha);
     imageStore(uOut, lx, debugState() ? vec4(0.5, 0.5, 0.5, hist.a + 1.0)
                                       : vec4(blended, hist.a + 1.0));

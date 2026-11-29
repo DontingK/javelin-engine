@@ -83,11 +83,15 @@ public final class RayTracingScene {
     /** 粗糙度/金属度属性名（L2a，反射 lobe 与 GI 无消费；无此属性走缺省值） */
     private static final String ROUGHNESS_PROPERTY = "_Roughness";
     private static final String METALLIC_PROPERTY = "_Metallic";
+    /** 自发光属性名（L3，Engine_Lumen_Plan §3.2）：颜色×强度预乘进代理表；无属性 = 不发光 */
+    private static final String EMISSIVE_COLOR_PROPERTY = "_EmissiveColor";
+    private static final String EMISSIVE_INTENSITY_PROPERTY = "_EmissiveIntensity";
     /**
-     * 代理表行字节数（64B）：baseColor vec4 + shading vec4（x=roughness y=metallic zw 预留）
-     * + vertexAddr uvec2 + indexAddr uvec2 + meta uvec4（stride/normalOffset/uvOffset/flags）
+     * 代理表行字节数（80B）：baseColor vec4 + shading vec4（x=roughness y=metallic zw 预留）
+     * + emissive vec4（rgb=自发光颜色×强度，a 预留，L3）+ vertexAddr uvec2 + indexAddr uvec2
+     * + meta uvec4（stride/normalOffset/uvOffset/flags）
      */
-    private static final int PROXY_BYTES = 64;
+    private static final int PROXY_BYTES = 80;
     /** flags bit0：索引缓冲为 UINT16（shader 按 uint 字拆半读，体素化 compute 同口径） */
     private static final int PROXY_FLAG_INDEX16 = 1;
 
@@ -124,17 +128,18 @@ public final class RayTracingScene {
         }
         ensureCapacity(instances.size());
         tlas.build(cmd, instances);
-        // 材质代理表（Lumen-lite L1/L2a）：customIndex 对齐 indexTable 的 SSBO。内容随 build
-        // 重打包上传——hostVisible 小表（64B/行）与 lightList 每帧同路径；材质色值编辑
+        // 材质代理表（Lumen-lite L1/L2a/L3）：customIndex 对齐 indexTable 的 SSBO。内容随 build
+        // 重打包上传——hostVisible 小表（80B/行）与 lightList 每帧同路径；材质色值编辑
         // 无版本号可比对（setColor 不自增 revision），低成本全量覆盖是唯一稳态口径。
         refreshProxyTable();
         return instances.size();
     }
 
     /**
-     * 材质代理表（Lumen-lite L1，Engine_Lumen_Plan.md §3）：shader 侧按命中
+     * 材质代理表（Lumen-lite L1/L2a/L3，Engine_Lumen_Plan.md §3）：shader 侧按命中
      * {@code instanceCustomIndex} 直查 {@code MaterialProxy}（baseColor 常量反照率 +
-     * 预留槽），命中点材质真值源不再依赖屏幕反查。行数空即不留缓冲。
+     * 粗糙度金属度 + emissive + 顶点直读地址），命中点材质真值源不再依赖屏幕反查。
+     * 行数空即不留缓冲。
      */
     private void refreshProxyTable() {
         int rows = indexTable.size();
@@ -165,6 +170,10 @@ public final class RayTracingScene {
             proxyPack.putFloat(floatPropOf(object.material(), ROUGHNESS_PROPERTY, 0.5f))
                     .putFloat(floatPropOf(object.material(), METALLIC_PROPERTY, 0.0f))
                     .putFloat(0.0f).putFloat(0.0f);
+            // emissive（L3）：自发光颜色×强度预乘，RTGI/反射命中点亮度加项；a 预留
+            float[] emissive = emissiveOf(object.material());
+            proxyPack.putFloat(emissive[0]).putFloat(emissive[1]).putFloat(emissive[2])
+                    .putFloat(0.0f);
             // buffer_reference 直读用顶点/索引缓冲设备地址（uvec2 = 低 32 位 + 高 32 位）
             Mesh mesh = object.mesh();
             long vertexAddr = mesh.vertexBufferDeviceAddress();
@@ -205,6 +214,24 @@ public final class RayTracingScene {
             }
         }
         return fallback;
+    }
+
+    /**
+     * 代理表自发光（L3）：声明了 COLOR/VECTOR 型 {@code _EmissiveColor} 才取
+     * （强度 {@code _EmissiveIntensity} 缺省 1 预乘），否则黑 = 不发光。
+     */
+    private static float[] emissiveOf(Material material) {
+        if (material.getShader() != null) {
+            MaterialProperty p = material.getShader().findProperty(EMISSIVE_COLOR_PROPERTY);
+            if (p != null && (p.getType() == MaterialPropertyType.COLOR
+                    || p.getType() == MaterialPropertyType.VECTOR)) {
+                float[] color = material.getColor(EMISSIVE_COLOR_PROPERTY);
+                float intensity = floatPropOf(material, EMISSIVE_INTENSITY_PROPERTY, 1.0f);
+                return new float[]{color[0] * intensity, color[1] * intensity,
+                        color[2] * intensity, 0.0f};
+            }
+        }
+        return new float[]{0.0f, 0.0f, 0.0f, 0.0f};
     }
 
 
