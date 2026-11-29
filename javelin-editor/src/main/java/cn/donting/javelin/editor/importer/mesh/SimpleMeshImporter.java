@@ -193,6 +193,20 @@ public class SimpleMeshImporter implements AssetImporter {
                 }
             }
 
+            // Lumen Mesh Cards（Engine_Lumen_Plan §9.3/U1，P-E=C）：导入期算好随产物落盘。
+            // 构建失败置 null 不阻断导入（warn 显性化——薄板/镂空/无三角形属正常缺失态，
+            // 消费侧 hit lighting 回退）；非 TRIANGLE_LIST 同口径跳过
+            try {
+                if (mesh.getTopology() == PrimitiveTopology.TRIANGLE_LIST
+                        && mesh.getSubmeshCount() > 0
+                        && mesh.getSubmeshIndexCount(0) >= 3) {
+                    mesh.recalculateCards();
+                }
+            } catch (RuntimeException e) {
+                LOGGER.warn("Mesh Cards 构建失败（card 置空，消费侧 hit lighting 回退）: {} — {}",
+                        sourceFile.getName(), e.getMessage());
+            }
+
             // 落盘：guid 真值=伴生 .meta（2026-10-29 拍板——guid 头只剩 src 下
             // .java 专属）；产物路径与 meta guid 同源（文件名/内容/index 三者一致）
             AssetMeta meta = task.getMeta();

@@ -19,6 +19,7 @@ import cn.donting.javelin.editor.debug.DebugLineAppState;
 import cn.donting.javelin.editor.debug.GBufferDebugAppState;
 import cn.donting.javelin.editor.debug.ShadowMapDebugAppState;
 import cn.donting.javelin.editor.debug.LightGizmoAppState;
+import cn.donting.javelin.editor.debug.LumenCardDebugAppState;
 import cn.donting.javelin.editor.debug.RayTraceDebugAppState;
 import cn.donting.javelin.core.render.ClearFlags;
 import cn.donting.javelin.core.render.picking.PickSystem;
@@ -153,6 +154,9 @@ public class JavelinEditor extends JavelinEngine {
             stateManager.attach(new ShadowMapDebugAppState());
             // 光照 gizmo（REND-13）：全场景灯线框（经 DebugLineAppState 统一提交）、工具菜单/F7 切换
             stateManager.attach(new LightGizmoAppState());
+            // Lumen Mesh Cards 直显（Engine_Lumen_Plan §9.4/U1）：全场景 card 盒线框
+            // （经 DebugLineAppState 统一提交）、工具菜单切换——U1 验收判据承载件
+            stateManager.attach(new LumenCardDebugAppState());
             // 光追求交直显（P4-06 B3）：F9 开关，半分辨率相机主射线命中距离铺满视口
             stateManager.attach(new RayTraceDebugAppState());
         }

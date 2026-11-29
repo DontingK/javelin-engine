@@ -28,11 +28,13 @@ import cn.donting.javelin.editor.menu.top.GridMenuCommand;
 import cn.donting.javelin.editor.debug.GBufferDebugAppState;
 import cn.donting.javelin.editor.debug.ShadowMapDebugAppState;
 import cn.donting.javelin.editor.debug.LightGizmoAppState;
+import cn.donting.javelin.editor.debug.LumenCardDebugAppState;
 import cn.donting.javelin.editor.menu.top.LightGizmoMenuCommand;
 import cn.donting.javelin.editor.menu.top.PostProcessingMenuCommand;
 import cn.donting.javelin.editor.menu.top.ShadowMapViewMenuCommand;
 import cn.donting.javelin.editor.menu.top.BloomMenuCommand;
 import cn.donting.javelin.editor.menu.top.GBufferViewMenuCommand;
+import cn.donting.javelin.editor.menu.top.LumenCardsMenuCommand;
 import cn.donting.javelin.editor.menu.top.PackMenuCommand;
 import cn.donting.javelin.editor.menu.top.PreferencesMenuCommand;
 import cn.donting.javelin.editor.menu.top.ProjectSettingsMenuCommand;
@@ -106,6 +108,11 @@ public final class EditorMenuSetup {
                 LightGizmoAppState.MODE_OFF));
         context.registerCommand(new LightGizmoMenuCommand("tools.lightGizmo.on",
                 LightGizmoAppState.MODE_ON));
+        // Lumen Cards 直显（Engine_Lumen_Plan §9.4/U1，2026-11-29）：工具菜单两项单选（关闭/显示）
+        context.registerCommand(new LumenCardsMenuCommand("tools.lumenCards.off",
+                LumenCardDebugAppState.MODE_OFF));
+        context.registerCommand(new LumenCardsMenuCommand("tools.lumenCards.on",
+                LumenCardDebugAppState.MODE_ON));
         context.registerCommand(new CompileMenuCommand());
         context.registerCommand(new PackMenuCommand());
         context.registerCommand(new PreferencesMenuCommand());
@@ -189,7 +196,10 @@ public final class EditorMenuSetup {
                         .item("tools.shadowView.cascade"))
                 .submenu(EditorLang.key("tools.lightGizmo"), gizmo -> gizmo
                         .item("tools.lightGizmo.off")
-                        .item("tools.lightGizmo.on"));
+                        .item("tools.lightGizmo.on"))
+                .submenu(EditorLang.key("tools.lumenCards"), cards -> cards
+                        .item("tools.lumenCards.off")
+                        .item("tools.lumenCards.on"));
 
         // 构建域（2026-10-11）：编译先禁用（入口拍板，引擎侧 compile 已备）、
         // 打包弹 CEF 对话框（独立前端页 pack.html，纯 UI 先行不接桥）

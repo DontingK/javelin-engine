@@ -3,6 +3,8 @@ package cn.donting.javelin.core.render.mesh;
 import cn.donting.javelin.ast.annotation.Reflective;
 import cn.donting.javelin.core.assets.AbsAsset;
 import cn.donting.javelin.core.physics.collision.Aabb;
+import cn.donting.javelin.core.render.lumen.MeshCard;
+import cn.donting.javelin.core.render.lumen.MeshCardBuilder;
 import cn.donting.javelin.core.serialize.InputCapsule;
 import cn.donting.javelin.core.serialize.OutputCapsule;
 import cn.donting.javelin.rhi.AccelerationStructure;
@@ -64,6 +66,10 @@ public class Mesh extends AbsAsset {
     ArrayList<SubMesh> submeshes = new ArrayList<>();
     /** 图元拓扑（默认三角列表；PSO 图元类型来源，随产物序列化） */
     private PrimitiveTopology topology = PrimitiveTopology.TRIANGLE_LIST;
+    /** Lumen Mesh Cards（Engine_Lumen_Plan §9.3/U1，P-E=C：导入期构建、随产物序列化；
+     *  null/空 = 无有效 card（构建失败/薄板/镂空），消费侧 hit lighting 回退；
+     *  read 只回写引用（红线 10），getter 不惰性算——重算是 {@link #recalculateCards()} 的显式动作 */
+    private ArrayList<MeshCard> cards;
 
     // 以下运行态字段 package-private：MeshUpload/MeshDraw 同包消费（用户侧零 GPU 暴露）；
     // 非 final：序列化反序列化需回写（AGENTS.md 红线 9）
@@ -100,6 +106,7 @@ public class Mesh extends AbsAsset {
         output.write("indices", indices);
         output.write("submeshes", submeshes);
         output.write("topology", topology);
+        output.write("cards", cards);
         output.write("keepCpuCopy", keepCpuCopy);
     }
 
@@ -113,6 +120,8 @@ public class Mesh extends AbsAsset {
         submeshes = subs != null ? subs : new ArrayList<>();
         topology = input.readEnum("topology", PrimitiveTopology.class,
                 PrimitiveTopology.TRIANGLE_LIST);
+        ArrayList<MeshCard> cardList = input.readArrayList("cards", MeshCard.class);
+        cards = cardList != null && !cardList.isEmpty() ? cardList : null;
         keepCpuCopy = input.readBoolean("keepCpuCopy", false);
     }
 
@@ -315,6 +324,55 @@ public class Mesh extends AbsAsset {
             }
         }
         setNormals(normals);
+    }
+
+    // ═══ Lumen Mesh Cards（Engine_Lumen_Plan §9.3/U1，P-E=C） ═══
+
+    /**
+     * Lumen Mesh Cards（导入期构建、随产物序列化；网格本地空间轴对齐矩形壳层）。
+     *
+     * <p>null / 空 = 无有效 card（构建失败 / 薄板 / 镂空），消费侧 hit lighting 回退
+     * （计划 §9.6）。getter 不惰性算——重算是 {@link #recalculateCards()} 的显式动作，
+     * 不藏进读取路径（与 bounds 惰性算的差别即此：bounds 可由顶点直接派生，
+     * cards 是昂贵的射线构建）。</p>
+     */
+    public List<MeshCard> cards() {
+        return cards;
+    }
+
+    /**
+     * 显式重算 Mesh Cards（先例 {@link #recalculateNormals()}——运行时改内存实例；
+     * 持久化走「保存 → 写回源 → 重导」）。
+     *
+     * @return 实际写入的 card 数（0 = 无有效层，cards 置 null）
+     * @throws UnsupportedOperationException 拓扑非 TRIANGLE_LIST（构建不支持）
+     */
+    public int recalculateCards() {
+        checkMutable();
+        if (topology != PrimitiveTopology.TRIANGLE_LIST) {
+            throw new UnsupportedOperationException(
+                    "recalculateCards 暂只支持 TRIANGLE_LIST，实际拓扑: " + topology);
+        }
+        float[] positions = positions();
+        if (positions == null) {
+            throw new IllegalStateException("recalculateCards 需要 setPositions");
+        }
+        if (indices == null || indices.length == 0) {
+            throw new IllegalStateException("recalculateCards 需要 setIndices（索引绘制路径）");
+        }
+        List<MeshCard> built = MeshCardBuilder.build(positions, indices);
+        if (built.isEmpty()) {
+            cards = null;
+            return 0;
+        }
+        cards = built instanceof ArrayList<MeshCard> raw ? raw : new ArrayList<>(built);
+        return cards.size();
+    }
+
+    /** 导入器装配期直写（同包；绕过 checkMutable 的构建失败置 null 口径由调用方保证） */
+    void setCards(List<MeshCard> cards) {
+        this.cards = cards == null || cards.isEmpty() ? null
+                : (cards instanceof ArrayList<MeshCard> raw ? raw : new ArrayList<>(cards));
     }
 
     // ═══ 访问器 ═══

@@ -89,6 +89,8 @@ public class DebugLineAppState extends AbsEditorAppState {
         DebugDrawLine.clear();
         // 光照 gizmo（REND-13）：由本状态代提交（全场景灯、不走选中门控）
         LightGizmoAppState.emitLightLines(engine);
+        // Lumen Mesh Cards 直显（Engine_Lumen_Plan §9.4/U1）：同口径代提交（全场景 card 盒）
+        LumenCardDebugAppState.emitCardLines(engine);
         Node selected = EditorSelection.getSelectedNode();
         if (selected == null) {
             return;
