@@ -17,10 +17,15 @@
 // TAA 式 3×3 邻域钳制（2026-11-28）：混合结果钳进本帧 raw 的局部 min/max——移动帧误判
 // 通过的历史被拉回当前范围，拖影一两帧消散，且是垃圾历史自我循环的兜底；NaN/Inf 显式
 // 拦截（未定义显存静默穿透比较判据）。因钳制兜底，相机移动帧恢复累积（移动直出会闪烁）。
+// 重投影采样 = 最近纹素点采（2026-11-28 二修）：wp 取自本帧抖动 G-Buffer，TAA 相位让
+// 表面点每帧摆动 ≈0.5 半分辨率纹素，LINEAR 插值会把摆动转成邻纹素权重摆动——二值边缘
+// （RT 阴影）明暗随相位持续跳动；NEAREST 后亚纹素摆动落在同一纹素内，与 #53 未抖动
+// 矩阵各司其职（矩阵保年龄稳定、采样保内容稳定）。
 //
 // ATrous 保边权与 ssao_blur 同源但加法线权：世界位置距离 + 法线夹角双拒绝，避免把
 // 掠射面/墙面反射跨几何糊到一起。深度容差按邻域世界位置步进自适应（斜面上不误拒）。
-// temporal 段的 binding4（法线槽）由 Java 侧绑世界位置占位——本段不读它，描述符不空即可。
+// temporal 段的 binding4（法线槽）同样绑真法线：十一修起本段也读它——进入时间累积的
+// 当前帧值要先做保边 3×3 平滑（法线夹角硬拒跨几何渗漏）。
 //
 // 分辨率口径（2026-11-28 二次修正）：uIn/uOut/历史与 scratch 同为半分辨率，texelFetch 的
 // px 坐标只对它们合法；uWorldPos/uNormal 是**全分辨率** G-Buffer，半分辨率像素 px 对应的
@@ -40,8 +45,11 @@ layout(binding = 4) uniform sampler2D uNormal;            // G-Buffer 世界法�
 
 layout(push_constant) uniform PushBlock {
     mat4 prevViewProj;   // 上帧未抖动 viewProj（本帧世界位置重投影找历史；RT raw 与抖动无关）
-    vec4 params;         // x = mode（0 temporal / 1 atrous）/ y = 历史 valid（0 直出）
-                         // z = atrous 步长（1 或 2，两迭代间隔开）/ w = 保留
+    vec4 params;         // x = mode（0 temporal / 1 atrous / 2 copy）/ y = 历史 valid（0 直出）
+                         // z = atrous 步长（1 或 2，两迭代间隔开）
+                         // w = ATrous 位置容差上限（世界米数；0 = 用 POS_TOL_FALLBACK）
+    vec4 prevJitter;     // xy = 上帧 TAA 抖动偏移（像素），重投影落点补偿用
+                         // z = 时域混合下限（按相机运动状态由 Java 侧传入）；w 保留
 } pc;
 
 const int MODE_TEMPORAL = 0;
@@ -49,29 +57,84 @@ const int MODE_ATROUS = 1;
 // MODE_COPY = 2：1:1 纹素拷贝（RT 阴影链专用——二值可见性不走 ATrous，temporal 后
 // 直接拷回消费图；原因见 RTShadowPass 注释）
 const int MODE_COPY = 2;
+// MODE_LOW_ACCUM = 3：低分辨率辐照度缓存累积（Lumen-lite screen-space radiance cache，
+// 2026-11-28 十二修）。uIn = 半分辨率 raw，uIn2 = 上帧低分缓存，uOut = 本帧低分缓存。
+// 一个低分格子覆盖 ratio×ratio 个半分辨率像素（= 2ratio×2ratio 全分辨率），其值 = 该块
+// raw 的均值再与上帧累积。**时序状态只存在这一层**，像素之间的漂移因此天然同步
+const int MODE_LOW_ACCUM = 3;
+// MODE_LOW_UP = 4：低分缓存双线性上采样回半分辨率 GI 消费图（uIn = 低分缓存）
+const int MODE_LOW_UP = 4;
 
-// 时域累积混色上限：静帧历史权重渐近 1，但不真到 1（保留 1/64 当前帧修正，
-// 光源/材质改动不至于滞后一整屏）
-const float MIN_FEEDBACK = 1.0 / 64.0;
-// ATrous 位置容差上限（2026-11-28）：掠射面（地面/墙面）邻域世界跨度自适应会放大到
-// 米级——亮区沿表面糊进阴影区（RT 阴影实机实锤）。保留自适应下限应付斜面误拒，
-// 钳住上限保边界；辐射度图的光滑性改由 temporal 提供
-const float POS_TOL_MAX = 0.30;
+// 时域累积混色下限（真正取值由 push prevJitter.z 按相机运动状态传入，Java 侧定
+// **静止 = 0**、移动 1/32）：地板就是纯累积架构的噪声下限——EWMA 稳态噪声 =
+// 单帧噪声 × sqrt(α/2)。暗区单帧相对噪声≈100%（射线多数打空），1/64→12%、
+// 1/256→6%、1/1024→2.5%，在 SNR≈1 的纯间接光暗区都可见成缓慢斑块。
+// 静止时地板为 0 的前提是**重投影落点稳定**（TAA 未启用 ⇒ G-Buffer 无抖动 ⇒ worldPos
+// 就是像素中心 ⇒ age 单调涨），此时纯 1/(age+1) 累积噪声一路压到零；一旦 TAA 启用，
+// 相位抖动会让重投影点摆动，需靠下面的 prevJitter 补偿守住这个前提。
+// 移动帧地板 1/32：响应快、不拖影，误差再由 μ±σ 钳制兜底——2026-11-28 七修
+// ATrous 位置容差上限的缺省值（真正的上限由 push params.w 按链路传入，0 = 用本缺省）。
+// 2026-11-28 五修：此前是全局常量 0.30——那是按 RT 阴影（二值可见性、绝不能糊）的
+// 口径定的。但 GI/反射是连续辐照度场，低频大范围空间模糊本来就是对的（Lumen 的
+// final gather 同样在 16×16 quad 内插值）。共用一个严格常量导致 GI 的 ATrous 在掠射
+// 暗区（邻域世界跨度米级）权重 exp(-1/0.30)≈0.03 几乎全拒——空间平滑整段失效，只剩
+// temporal 地板磨噪 → 各像素累积相位不同，成缓慢流动斑块。上限改按 mode 传入：
+// GI 2.5 / 反射 1.0；阴影链走 COPY 根本不进 ATrous，不受影响
+const float POS_TOL_FALLBACK = 0.30;
 
 // 半分辨率像素 → 全分辨率 G-Buffer uv：对应纹素是 2p（取块内首纹素中心，NEAREST 点采）
 vec2 gUV(ivec2 p) { return (vec2(p) * 2.0 + 0.5) / vec2(textureSize(uWorldPos, 0)); }
 
+// 排障染色（--rtDenoiseDebug，pc.prevJitter.w > 0.5）：把 temporal 各条「不累积」出口
+// 染成不同颜色，用一屏画面直接看出「哪一半屏幕在累积、另一半是因为什么被拒」——
+// 越界=红 / 相机后方=蓝 / 历史无效=品红 / 位置不匹配=绿 / 垃圾历史=青 / 背景=黄。
+// 正常累积的像素保留原色。改这里只为定位，不影响非 debug 路径
+bool debugState() { return pc.prevJitter.w > 0.5; }
+void storeReject(ivec2 px, vec3 tint, vec3 fallback, float age) {
+    imageStore(uOut, px, vec4(debugState() ? tint : fallback, age));
+}
+
 void temporalAccumulate(ivec2 px, ivec2 size) {
-    vec4 cur = texelFetch(uIn, px, 0);
     vec4 wp = texture(uWorldPos, gUV(px));
+    // 当前帧输入改为「保边 3×3 平滑值」（2026-11-28 十一修，治 per-pixel 独立漂移）：
+    // 慢漂移之所以看起来像「水在流」，是因为每个像素各自累积、各自随机游走，相邻像素
+    // 互不同步 → 空间上形成缓慢移动的纹理。把进入累积的当前帧值先按世界位置 + 法线做
+    // 保边 3×3 加权平均，相邻像素的输入就高度相关（核重叠 8/9），累积漂移随之同步，
+    // 空间纹理消失、只剩整体极慢的明暗起伏（人眼几乎不可见）。几何边界由法线夹角硬拒，
+    // 不会被糊过墙角/墙地交界。mu/m2 顺便在同一轮取到，供后面的方差钳制用
+    vec3 nrm = texture(uNormal, gUV(px)).xyz;
+    nrm = dot(nrm, nrm) > 1e-6 ? normalize(nrm) : vec3(0.0, 0.0, 1.0);
+    vec3 curSum = vec3(0.0);
+    float curWsum = 0.0;
+    vec3 mu = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), size - 1);
+            vec3 c = texelFetch(uIn, q, 0).rgb;
+            mu += c;
+            m2 += c * c;
+            vec4 qwp = texture(uWorldPos, gUV(q));
+            float wgt = 0.0;
+            if (qwp.w > 0.5) {
+                vec3 qn = texture(uNormal, gUV(q)).xyz;
+                qn = dot(qn, qn) > 1e-6 ? normalize(qn) : vec3(0.0, 0.0, 1.0);
+                float d = distance(qwp.xyz, wp.xyz);
+                wgt = exp(-d / 0.4) * pow(max(dot(qn, nrm), 0.0), 8.0);
+            }
+            curSum += c * wgt;
+            curWsum += wgt;
+        }
+    }
+    vec3 curCol = curWsum > 1e-4 ? curSum / curWsum : texelFetch(uIn, px, 0).rgb;
     if (wp.w < 0.5) {
         // 背景：无表面即无间接光贡献，历史也无意义——直出当前值并归零年龄
-        imageStore(uOut, px, vec4(cur.rgb, 0.0));
+        storeReject(px, vec3(1.0, 1.0, 0.0), curCol, 0.0);
         return;
     }
     if (pc.params.y < 0.5) {
         // 历史无效（断帧/resize/相机移动/纹理换代）：直出当前帧，年龄从 1 起累积
-        imageStore(uOut, px, vec4(cur.rgb, 1.0));
+        storeReject(px, vec3(1.0, 0.0, 1.0), curCol, 1.0);
         return;
     }
 
@@ -79,51 +142,75 @@ void temporalAccumulate(ivec2 px, ivec2 size) {
     // textureSize 取的就是历史图自身尺寸）
     vec4 clip = pc.prevViewProj * vec4(wp.xyz, 1.0);
     if (clip.w <= 1e-5) {
-        imageStore(uOut, px, vec4(cur.rgb, 1.0));
+        storeReject(px, vec3(0.0, 0.0, 1.0), curCol, 1.0);
         return;
     }
     vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    // 补偿上帧 TAA 抖动（2026-11-28 六修）：wp 取自**抖动后**的 G-Buffer，直接重投影
+    // 得到的是「上帧抖动后的采样点」位置，不是上帧历史纹素的网格位置——减掉上帧抖动
+    // 偏移才落回纹素网格。不补偿时静止帧的重投影点逐帧摆动（Halton 8 相 ≤0.5 全分辨率
+    // 像素），落在半分辨率纹素边界附近时 NEAREST 的 hpx 会在相邻纹素间来回跳，每次
+    // 取到累积相位不同的邻居——输出呈随相位走的结构化斑块（盒内暗区「水流」实锤：
+    // bypass 无此段故无水流）
+    uv -= pc.prevJitter.xy / vec2(textureSize(uWorldPos, 0));
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        imageStore(uOut, px, vec4(cur.rgb, 1.0));   // 上帧在屏外：这个表面没有历史
+        storeReject(px, vec3(1.0, 0.0, 0.0), curCol, 1.0);   // 上帧在屏外：这个表面没有历史
         return;
     }
 
-    vec4 hist = texture(uIn2, uv);
+    // 重投影采样取最近纹素（NEAREST）：wp 来自「本帧抖动 G-Buffer」，TAA Halton 相位
+    // 让同一半分辨率纹素的表面点每帧摆动 ≤1 全分辨率像素（≈0.5 半分辨率纹素）——
+    // LINEAR 采样会把摆动变成邻纹素插值权重的摆动，二值边缘（RT 阴影）明暗随相位
+    // 持续跳动（2026-11-28 静止相机实机实锤）。点采后亚纹素摆动落在同一纹素内，
+    // 静止帧历史稳定；移动帧另有 min/max 邻域钳制兜底
+    ivec2 hpx = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+    vec4 hist = texelFetch(uIn2, hpx, 0);
     float age = hist.a;
     // 垃圾历史保险丝：未定义显存的 age/rgb 可能是 NaN/Inf（resize 换代、首启）——NaN
     // 静默穿透一切比较判据，混入后按 α 自我循环永不消散，必须显式拦截
     if (isnan(age) || isinf(age) || any(isnan(hist.rgb)) || any(isinf(hist.rgb))) {
-        imageStore(uOut, px, vec4(cur.rgb, 1.0));
+        storeReject(px, vec3(0.0, 1.0, 1.0), curCol, 1.0);
         return;
     }
-    // 历史位置的世界位置离散度：重投影点采到的世界位置若与本像素差太远，
-    // 说明是遮挡边界/新入屏表面，历史不可信——直出当前帧
-    vec3 histPos = texture(uWorldPos, uv).xyz;
-    bool disjoint = texture(uWorldPos, uv).w < 0.5
-            || distance(histPos, wp.xyz) > 0.15;
+    // 历史位置的离散度判据（2026-11-28 四修）：阈值按本像素邻域世界跨度自适应。
+    // 掠射面（后墙底部/地面远端）相邻纹素世界距离可达米级（Pitfalls #52 同源），固定
+    // 0.15 会把这些像素逐帧判成 disjoint → 直出 raw、age 恒 1，时域累积完全不生效，
+    // raw 方差经 ATrous 扩散成缓慢波浪（盒内暗区「水流」实机实锤：亮区非掠射不受影响，
+    // 故只暗区可见）。误容进来的错误历史仍由 μ±σ 钳制兜底
+    ivec2 wpx = clamp(ivec2(uv * vec2(textureSize(uWorldPos, 0))), ivec2(0),
+                      textureSize(uWorldPos, 0) - 1);
+    vec4 hwp = texelFetch(uWorldPos, wpx, 0);
+    ivec2 pxR = clamp(px + ivec2(1, 0), ivec2(0), size - 1);
+    ivec2 pxD = clamp(px + ivec2(0, 1), ivec2(0), size - 1);
+    float span = max(distance(texture(uWorldPos, gUV(pxR)).xyz, wp.xyz),
+                     distance(texture(uWorldPos, gUV(pxD)).xyz, wp.xyz));
+    float posTol = max(0.15, span * 3.0);
+    bool disjoint = hwp.w < 0.5
+            || distance(hwp.xyz, wp.xyz) > posTol;
     if (age <= 0.0 || disjoint) {
-        imageStore(uOut, px, vec4(cur.rgb, 1.0));
+        storeReject(px, vec3(0.0, 1.0, 0.0), curCol, 1.0);
         return;
     }
 
-    // 年龄自适应 α：新表面收敛快（α 大），静帧渐近收敛（α 小）
-    float alpha = clamp(1.0 / (age + 1.0), MIN_FEEDBACK, 1.0);
-    vec3 blended = mix(hist.rgb, cur.rgb, alpha);
-    // TAA 式 3×3 邻域钳制（2026-11-28，拖影根治）：混合结果钳进本帧 raw 的局部
-    // min/max——移动帧误判通过的历史被拉回当前范围，拖影一两帧内消散；静帧累积路径
-    // 里钳制是恒等操作，不损伤收敛。同时兜底「有限但离谱」的垃圾 rgb
-    vec3 mn = cur.rgb;
-    vec3 mx = cur.rgb;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), size - 1);
-            vec3 c = texelFetch(uIn, q, 0).rgb;
-            mn = min(mn, c);
-            mx = max(mx, c);
-        }
-    }
-    blended = clamp(blended, mn, mx);
-    imageStore(uOut, px, vec4(blended, age + 1.0));
+    // 年龄自适应 α：新表面收敛快（α 大），静帧渐近收敛（α 小到无地板）。
+    // 地板按相机运动状态取：静止 ≈ 无地板（真正收敛、噪声持续下降）；移动 1/32
+    // （快速跟上、不拖影，误差由下面的邻域钳制兜底）
+    float minFeedback = clamp(pc.prevJitter.z, 0.0, 1.0);
+    float alpha = clamp(1.0 / (age + 1.0), minFeedback, 1.0);
+    vec3 blended = mix(hist.rgb, curCol, alpha);
+    // 3×3 邻域方差钳制（2026-11-28 三修，取代 min/max 钳制）：min/max 范围会被
+    // firefly 离群值（暗区少量射线打到亮面产生的高亮点）撑到失效——暗部钳不住，
+    // 滞后/相位摆动成分在低信号区以缓慢亮度波显现（盒顶/后墙「水流」实机实锤，
+    // 亮区信号强不可见故呈「右半屏」假屏幕锁定）。μ±1σ 对离群值鲁棒，暗部范围
+    // 收紧两倍以上；移动帧误判通过的历史同样被拉回当前范围，拖影一两帧消散。
+    // 同时兜底「有限但离谱」的垃圾 rgb。
+    mu /= 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
+    blended = clamp(blended, mu - sigma, mu + sigma);
+    // 染色现场也把「正常累积」标成中灰（--rtDenoiseDebug）：否则全屏都在累积时画面看起来
+    // 与正常渲染无异，分不清「染色没生效」和「没有像素被拒」——这两件事的处理方向完全不同
+    imageStore(uOut, px, debugState() ? vec4(0.5, 0.5, 0.5, age + 1.0)
+                                      : vec4(blended, age + 1.0));
 }
 
 void atrousFilter(ivec2 px, ivec2 size) {
@@ -138,11 +225,12 @@ void atrousFilter(ivec2 px, ivec2 size) {
     n = nlen > 1e-6 ? normalize(n) : vec3(0.0, 0.0, 1.0);
 
     int step = max(int(pc.params.z), 1);
-    // 深度容差：中心邻一个步长内的世界位置跨度自适应（斜面上不误拒），钳上限防掠射面
-    // 米级过模糊（POS_TOL_MAX）
+    // 深度容差：中心邻一个步长内的世界位置跨度自适应（斜面上不误拒），上限按链路传入
+    // （GI/反射 = 连续辐照度场，允许米级低频平滑；上下限都由 params.w 定，0 走缺省）
     ivec2 stepPx = clamp(px + ivec2(step, 0), ivec2(0), size - 1);
     vec3 wpStep = texture(uWorldPos, gUV(stepPx)).xyz;
-    float posTol = min(max(0.05, distance(wpStep, wp.xyz) * 1.5), POS_TOL_MAX);
+    float tolMax = pc.params.w > 0.05 ? pc.params.w : POS_TOL_FALLBACK;
+    float posTol = min(max(0.05, distance(wpStep, wp.xyz) * 1.5), tolMax);
 
     vec3 sum = cur.rgb;
     float wsum = 1.0;
@@ -173,6 +261,74 @@ void atrousFilter(ivec2 px, ivec2 size) {
     imageStore(uOut, px, vec4(sum / wsum, cur.a));
 }
 
+// 低分辨率辐照度缓存累积（Lumen-lite）：每个低分格子 = 一块 raw 的均值 + 上帧累积。
+// 关键点：**唯一带时间状态的地方是这张低分图**，相邻像素读到的是同一格（经双线性插值），
+// 它们的漂移必然同步，不会拼成流动纹理（Pitfalls #63）
+void lowAccumulate(ivec2 lx, ivec2 lsize) {
+    ivec2 semi = textureSize(uIn, 0);
+    int ratio = max(int(semi.x / max(lsize.x, 1)), 1);
+    ivec2 base = lx * ratio;
+    ivec2 center = clamp(base + ivec2(ratio / 2), ivec2(0), semi - 1);
+    vec4 wp = texture(uWorldPos, gUV(center));
+    if (wp.w < 0.5) {
+        // 背景格：无表面，写零并把年龄归零
+        imageStore(uOut, lx, vec4(0.0));
+        return;
+    }
+    // 本格 raw 均值（步进取 ratio/4，最多 4×4 = 16 点覆盖整块）
+    int st = max(ratio / 4, 1);
+    vec3 sum = vec3(0.0);
+    int n = 0;
+    for (int y = 0; y < ratio; y += st) {
+        for (int x = 0; x < ratio; x += st) {
+            ivec2 q = clamp(base + ivec2(x, y), ivec2(0), semi - 1);
+            sum += texelFetch(uIn, q, 0).rgb;
+            n++;
+        }
+    }
+    vec3 cur = n > 0 ? sum / float(n) : texelFetch(uIn, center, 0).rgb;
+
+    if (pc.params.y < 0.5) {
+        imageStore(uOut, lx, vec4(cur, 1.0));
+        return;
+    }
+    vec4 clip = pc.prevViewProj * vec4(wp.xyz, 1.0);
+    if (clip.w <= 1e-5) {
+        imageStore(uOut, lx, vec4(cur, 1.0));
+        return;
+    }
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        imageStore(uOut, lx, vec4(cur, 1.0));
+        return;
+    }
+    ivec2 hpx = clamp(ivec2(uv * vec2(lsize)), ivec2(0), lsize - 1);
+    vec4 hist = texelFetch(uIn2, hpx, 0);
+    if (hist.a <= 0.0 || isnan(hist.a) || isinf(hist.a)
+            || any(isnan(hist.rgb)) || any(isinf(hist.rgb))) {
+        imageStore(uOut, lx, vec4(cur, 1.0));
+        return;
+    }
+    // 低分格子本已聚合数十个像素，误容进来的历史影响很小，不再做逐像素位置的严格判据
+    // （那需要逐格的世界位置历史，收益不抵成本）；相机移动由 minFeedback 兜住响应速度
+    float alpha = clamp(1.0 / (hist.a + 1.0), clamp(pc.prevJitter.z, 0.0, 1.0), 1.0);
+    vec3 blended = mix(hist.rgb, cur, alpha);
+    imageStore(uOut, lx, debugState() ? vec4(0.5, 0.5, 0.5, hist.a + 1.0)
+                                      : vec4(blended, hist.a + 1.0));
+}
+
+// 低分缓存 → 半分辨率消费图：归一化坐标双线性插值（uIn 绑定 LINEAR 采样器）。
+// 插值使像素值由格值组合而成，相邻像素之间不存在独立的时间状态
+void lowUpsample(ivec2 px, ivec2 size) {
+    vec4 wp = texture(uWorldPos, gUV(px));
+    if (wp.w < 0.5) {
+        imageStore(uOut, px, vec4(0.0));   // 背景：无间接光
+        return;
+    }
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    imageStore(uOut, px, vec4(texture(uIn, uv).rgb, 1.0));
+}
+
 void main() {
     ivec2 size = imageSize(uOut);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -181,6 +337,10 @@ void main() {
     }
     if (int(pc.params.x) == MODE_TEMPORAL) {
         temporalAccumulate(px, size);
+    } else if (int(pc.params.x) == MODE_LOW_ACCUM) {
+        lowAccumulate(px, size);
+    } else if (int(pc.params.x) == MODE_LOW_UP) {
+        lowUpsample(px, size);
     } else if (int(pc.params.x) == MODE_COPY) {
         imageStore(uOut, px, texelFetch(uIn, px, 0));
     } else {

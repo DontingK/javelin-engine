@@ -30,5 +30,15 @@ void main() {
     // 绝对帧缓冲位置）——故按 gl_FragCoord 绝对坐标换算纹理 UV，1:1 取回本像素
     vec2 uv = gl_FragCoord.xy / vec2(textureSize(srcColor, 0));
     vec3 hdr = texture(srcColor, uv).rgb;
-    outColor = vec4(highlightShoulder(hdr, pc.params.x), 1.0);
+    vec3 color = highlightShoulder(hdr, pc.params.x);
+    // 暗部色阶断层抑制（2026-11-28）：输出目标是 8-bit，暗区 HDR 值经 tonemap 后相邻
+    // 色阶之间的间隔远大于局部渐变步长——大片同色 + 阶梯边界，边界再被 TAA 的累积与
+    // 钳制带着来回漂移，观感就是「水纹/水流」（盒内纯间接光暗区实机实锤，且关掉 GI/反射
+    // 都无效——因为它在最终量化这一步）。加 ±0.5 LSB 三角分布抖动把台阶打散成细噪，
+    // 均值不变；TAA 打开时细噪再被平均掉，静止画面不会留下可见噪点
+    float d1 = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    float d2 = fract(sin(dot(gl_FragCoord.xy + vec2(37.0, 17.0), vec2(12.9898, 78.233)))
+            * 43758.5453);
+    float tpdf = d1 + d2 - 1.0;   // 三角分布，[-1, 1]，期望 0
+    outColor = vec4(clamp(color + tpdf / 255.0, 0.0, 1.0), 1.0);
 }

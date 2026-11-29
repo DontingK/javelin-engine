@@ -50,6 +50,9 @@ public final class RTShadowPass implements RenderPass {
 
     private static final Logger log = LoggerFactory.getLogger(RTShadowPass.class);
 
+    /** 上帧抖动偏移取用缓冲（零分配） */
+    private final float[] prevJitterTmp = new float[2];
+
     private static final String SHADER = "core/shadow/rtshadow.compute";
     private static final String PASS_NAME = "RTShadow";
     /** 降噪用途子键（历史/中转图族内区分阴影与 GI/反射） */
@@ -61,6 +64,17 @@ public final class RTShadowPass implements RenderPass {
     private static final float NORMAL_BIAS = 0.05f;
     /** 起点沿光方向抬升（世界单位）：补法线背光侧 */
     private static final float DIRECTION_BIAS = 0.01f;
+
+    /**
+     * 阴影链是否走时域累积（默认 {@code true}，2026-11-28 十三修）。
+     *
+     * <p>曾经因「8 tap 螺旋相位逐帧旋转 + temporal 累积」呈水流（Pitfalls #62）而关掉；
+     * 相位改为**只依赖像素、不依赖帧**之后，静止帧的 raw 完全确定，temporal 累积恒等于
+     * 该值——不再制造漂移，反而能在相机旋转时压住半影闪烁（α 地板 1/32 保证跟得上）。
+     * 半影的空间噪点由 TAPS 8→16 承担（定相位下 tap 数就是量化级数）。</p>
+     */
+    private static final boolean SHADOW_TEMPORAL = cn.donting.javelin.core.LaunchArgs
+            .getBoolean("rtShadowTemporal", true);
 
     private final Device device;
     private final RenderingSystem renderingSystem;
@@ -192,6 +206,9 @@ public final class RTShadowPass implements RenderPass {
         if (!denoise) {
             return;   // 降噪链未就绪（着色器缺失）：可见性图即最终图（逐帧二值，边缘有锯齿）
         }
+        if (!SHADOW_TEMPORAL) {
+            return;   // 默认直出 raw：8 tap 空间平均已是灰阶半影，不做时间累积（见字段注释）
+        }
         // temporal：raw + 上帧历史 → 新历史（写另一代）；读代随帧奇偶交替（ping-pong 必须交替）
         Texture histRead = renderingSystem.rtDenoiseHistFor(
                 viewName, DENOISE_USAGE, (int) (ctx.frame().frameIndex() % 2));
@@ -199,9 +216,13 @@ public final class RTShadowPass implements RenderPass {
         if (histWrite == null) {
             return;   // ping-pong 另一代缺失（不应发生——创建即两代）：退直出
         }
+        renderingSystem.rtPrevJitterFor(viewName, prevJitterTmp);
+        float minFeedback = renderingSystem.rtCameraMoved(viewName)
+                ? 1.0f / 32.0f : 0.0f;
         denoiser.addTemporalPass(viewName + "#shT", graph,
                 viewName + ":" + PASS_NAME + ":Temporal",
-                visibility, histRead, worldPos, prevViewProj, historyValid);
+                visibility, histRead, worldPos, normal, prevViewProj, historyValid,
+                prevJitterTmp[0], prevJitterTmp[1], minFeedback);
         denoiseFrames.put(viewName, ctx.frame().frameIndex());
         // temporal 输出 1:1 拷回可见性图（着色端消费点），不走 ATrous：二值可见性的
         // 保边位置容差按邻域世界位置跨度自适应，掠射面（地面/墙面）被放大到米级——

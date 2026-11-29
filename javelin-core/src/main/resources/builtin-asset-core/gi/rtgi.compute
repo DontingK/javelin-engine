@@ -1,186 +1,229 @@
-// 光追漫反射 GI（P4-06 B7）：半分辨率逐像素在世界位置上半球余弦采样 N 条射线，
-// 命中后反查屏幕 G-Buffer 取反照率/法线，估算 1-bounce 间接辐照度。
-//
-// 为什么命中点要"反查屏幕"而不是直接读材质：ray query 只回 instanceCustomIndex /
-// geometryIndex / barycentrics，没有 hit shader 与 SBT，图上不存在"命中点材质"这一信息源。
-// 屏幕反查是零额外内存的做法：命中点投影回本帧屏幕，取该像素的 G-Buffer 反照率与法线；
-// 屏外或背面（正常现象，入射方向覆盖了看不见的面）回退常量，代价是间接光偏灰。
-//
-// 没有二次阴影 → 改为「命中点朝阳面补一条主光可见性射线」（REND-23-B 首步，B 方案
-// 2026-11-27）：只对 ndl>0 的命中发主光方向的求交射线，遮挡则太阳项归零——治封闭
-// 空间漏光（盒内地面/内壁被盒体遮挡却仍吃全额太阳辐照度，实测盒内阴影不对、邻壁亮斑
-// 像反射）。天光项不补——按 GI 天光常量近似（独立来源 Environment.giSkySetting：
-// RTGI 档常量环境项被桥清零，2026-11-28 修复「共用断供只剩太阳弹射」），1 spp 量级的
-// 既有取舍不变。
-
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// ═══ RTGI 主 kernel（REND-21-D，四期施工序⑦ B7） ═══
+//
+// 世界空间辐照缓存：VBuffer 世界位置/法线 → 一级表面半球 SPP 方向 rayQuery
+// 求交 → 命中点 L1 恒定光照近似（主光 ndl + 主光遮挡 rayQuery + 环境项）
+// → 输出 vec4(radiance, hitT)（hitT = 平均命中距离，miss 记 0；L4 降噪复用
+// TAA 世界位置验证，未用）。
+// 世界缓存失效策略：SSAO 同款帧失效——切场景/resize/相机跳变/上帧未渲染即
+// 全量重建（本轮 hash 直挂主视图，半分辨率后处理降噪通用口径与 REND-22 收敛）。
+//
+// ── Lumen-lite（Engine_Lumen_Plan.md）L1 已验收 2026-11-28 ──
+// 屏外命中 albedo 原屏幕反查（命中 → projectToScreen → uAlbedo）已退役：
+// set0 binding4 = 材质代理表 SSBO（RayTracingScene 随 TLAS 每帧刷新），命中
+// 实例按 instanceCustomIndex 直查 baseColor——屏外丢失（遮挡退出即 0.5 灰）、
+// 换视角 uGi 明暗重排（绕锥采样点轮换）两条先天性病同根治。命中着色法线 L1
+// 沿用 -dir 回退；L2a（本批）改顶点法线重心插值（buffer_reference 直读命中
+// 实例的顶点/索引缓冲），无 NORMAL 属性的网格仍回退 -dir。
+//
+// 天光：v0.2 用 Environment.giSkySetting（AmbientMode 档位独立来源，不依赖
+// skybox——修复「挂天空盒才有天光、下 RTGI 模式断供变 0」的 gating 脱节）；
+// L1 起 S 命中同样走代理表。
 
-layout(binding = 0) uniform accelerationStructureEXT uTlas;
-layout(binding = 1, rgba16f) uniform image2D uGi;
-layout(binding = 2) uniform sampler2D uWorldPos;   // RGBA32F：xyz=世界位置，w=有效标志
-layout(binding = 3) uniform sampler2D uNormal;     // RGBA16F：世界空间法线
-layout(binding = 4) uniform sampler2D uAlbedo;     // RGBA8：rgb=反照率，a=有效标志
+layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(push_constant) uniform PushBlock {
-    mat4 viewProj;    // 本帧未抖动 viewProj（命中点投影回屏幕用）
-    vec4 params;      // x = spp / y = tMax / z = 帧序号（采样相位） / w = 起点偏移
-    vec4 sunRad;      // rgb = 主光辐照度（颜色 × 强度），w = 主光开关
-    vec4 ambientRad;  // rgb = GI 天光辐照度（RTGI 档独立来源——Environment.giSkySetting）
-    vec4 lightDir;    // xyz = 指向光源的方向（已归一化），w = sunVisible 求交 tMax（与 RT 阴影同口径）
-} pc;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, rgba16f) uniform image2D uGi;
+layout(set = 0, binding = 2) uniform sampler2D gbufferWorldPos;
+layout(set = 0, binding = 3) uniform sampler2D gbufferNormal;
+
+// ─── 材质代理表（Lumen-lite L1/L2a：customIndex 直查 + 顶点缓冲直读） ───
+
+layout(buffer_reference, std430) buffer IndexBlock {
+    uint indices[];
+};
+
+layout(buffer_reference, std430) buffer VertexBlock {
+    float values[];
+};
+
+struct MaterialProxy {
+    vec4 baseColor;      // rgb = 常量反照率（无 _Color 属性回退 0.5 灰），a = 有效标志
+    vec4 shading;        // x = 粗糙度，y = 金属度，zw 预留（L2a；GI 无消费）
+    uvec2 vertexAddr;    // 顶点缓冲 buffer_reference 地址（低/高 32 位）
+    uvec2 indexAddr;     // 索引缓冲 buffer_reference 地址（UINT32，与 BLAS 同口径）
+    uvec4 meta;          // x = stride（字节）y = NORMAL 偏移 z = UV0 偏移 w = flags
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer ProxyBlock {
+    MaterialProxy proxies[];
+};
+
+layout(push_constant) uniform Push {
+    vec4 params;        // x = SPP / y = maxDistance / z = 帧序号 / w = 起点法线偏移
+    vec4 sunRadiance;   // rgb = 主光辐照度，w = 主光开关
+    vec4 ambientRadiance;
+    vec4 lightDir;      // xyz = 指向光源的单位方向，w = sunVisible 求交 tMax（RT 阴影同口径 150）
+    uvec4 counts;       // x = 代理表行数上界（空场景 TLAS 无实例的防护）
+};
 
 const float PI = 3.14159265359;
 
-// 屏幕反查失败时的缺省反照率（中性灰：不带材质色，但不至于把间接光压死）
-const float FALLBACK_ALBEDO = 0.5;
-
-// 命中点二次可见性偏移（与 rtshadow.compute 的 NORMAL_BIAS/DIRECTION_BIAS 同值：
-// 防薄面/掠射自交的同一口径）
-const float HIT_NORMAL_BIAS = 0.05;
-const float HIT_DIRECTION_BIAS = 0.01;
-
-// cull mask 位 0 = 光传输遮挡者（不透明且 castShadow，与 CSM 口径一致；
-// RayTracingScene.MASK_LIGHT_OCCLUDER。透明物/编辑器辅助网格不挡间接光）。
-// 文件域声明——sunVisible 定义在 main 之前就要引用（2026-11-28 曾误放 main 内致编译失败）
-const uint CULL_LIGHT_OCCLUDER = 0x01;
-
-// 命中点沿主光方向是否通天（B 方案：仅朝阳命中调用；遮挡 = 太阳项归零）。
-// tMax 用 lightDir.w（150，与 RT 阴影同口径）——不能借用 params.y 的 GI 采样距离（20m），
-// 否则远处遮挡者不挡 GI 太阳项，弹射与直接光阴影口径打架
-bool sunVisible(vec3 hit, vec3 n, vec3 L) {
-    vec3 o = hit + n * HIT_NORMAL_BIAS + L * HIT_DIRECTION_BIAS;
-    rayQueryEXT sq;
-    rayQueryInitializeEXT(sq, uTlas, gl_RayFlagsOpaqueEXT, CULL_LIGHT_OCCLUDER,
-            o, 0.0, L, pc.lightDir.w);
-    while (rayQueryProceedEXT(sq)) {
-    }
-    return rayQueryGetIntersectionTypeEXT(sq, true)
-            == gl_RayQueryCommittedIntersectionNoneEXT;
-}
-
-float radicalInverse(uint bits) {
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10;
-}
-
-// 精度安全的二维 hash（无 sin——大坐标下 sin 系 hash 精度会崩）
+// 精度安全的二维 hash（与 rtreflect.compute 同款；大坐标下 sin 系 hash 精度会崩）
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
 
-vec2 hammersley(int i, int n) {
-    return vec2(float(i) / float(max(n, 1)), radicalInverse(uint(i)));
+// 整数 pcg hash（2026-11-28 八修，采样随机数专用）
+//
+// 为什么不能用 hash12(vec2(pixel) + frame*17.0)：frame 被当作**同量平移**加进 x/y 两个
+// 分量，而 hash12 对 fract(p*0.1031) 敏感——0.1031 的周期 ≈ 9.7，每次 +17 的平移量
+// 17*0.1031 ≈ 1.753 恰是约 18% 一个周期。于是相邻帧的随机场是「同一图案的平移副本」：
+// 单帧看是噪点（bypass 正常），逐帧累积就留下方向性残影——盒内纯间接光暗区呈缓慢
+// 流水（2026-11-28 实机实锤：TAA 全程未启用、重投影落点稳定，残影只可能来自帧间相关）。
+// pcg3 是整数混合，像素/帧号/采样序号直接参与乘法与异或，逐帧真正独立。
+uint pcg3(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
 }
 
-// 余弦加权半球采样（PDF = cos/π）：出射辐照度估计 = 1/N Σ L(hit)，权重已在采样里吃掉了
-vec3 cosineHemisphere(vec2 u, vec3 n) {
-    float r = sqrt(u.x);
-    float phi = 2.0 * PI * u.y;
-    vec3 up = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    vec3 t = normalize(cross(up, n));
+float rand3(ivec2 p, uint f, uint k) {
+    uint v = (uint(p.x) * 1973u) ^ (uint(p.y) * 9277u) ^ (f * 26699u) ^ (k * 4317u);
+    return float(pcg3(v)) / 4294967295.0;
+}
+
+// 以 n 为轴向的锥内随机方向：方位角与极径各吃一个独立 hash，逐像素/逐帧/逐采样
+// 完全解相关。halton 固定底点只旋方位角会留下空间相干结构（4 个采样点的极径/
+// 仰角集合全屏相同），temporal 收敛后结构仍在随相位缓慢流动——盒顶「水流」实机
+// 实锤（2026-11-28）；白噪声形态下累积才收敛于真值
+vec3 coneDirection(vec3 n, float u1, float u2, float halfAngleCos) {
+    vec3 t = normalize(abs(n.y) < 0.999 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
     vec3 b = cross(n, t);
-    return normalize(t * (r * cos(phi)) + b * (r * sin(phi))
-            + n * sqrt(max(0.0, 1.0 - u.x)));
+    float theta = 2.0 * PI * u1;
+    float z = mix(1.0, halfAngleCos, u2);   // [cos(半角), 1] 均匀
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    return normalize(t * (r * cos(theta)) + b * (r * sin(theta)) + n * z);
 }
 
-// 命中点 → 屏幕 uv；w = 1 表示「屏内且镜头可见」。只查屏界不够：背对镜头/被前景
-// 挡住的命中也会投影进屏，反查拿到的是该像素上**别的东西**的反照率/法线——盒内
-// 乱反射/重影的根因（2026-11-28）。用 G-Buffer 世界位置比对裁决：命中点可见时两者
-// 重合（距离≈0）；该像素是天空（w<0.5）或更近表面时判不可见，调用方走灰色回退。
-vec4 projectToScreen(vec3 p) {
-    vec4 clip = pc.viewProj * vec4(p, 1.0);
-    if (clip.w <= 1e-5) {
-        return vec4(0.0);
+// ─── L2a 命中点顶点法线重心插值 ───
+// rayQueryGetIntersectionBarycentricsEXT 返回的是命中三角形的重心坐标
+//（vec2 = 第 2、3 顶点的权重，b0 = 1 - u - v）；顶点/索引缓冲按
+// instanceCustomIndex 从代理表取（buffer_reference 直读，GL_EXT_buffer_reference_uvec2）。
+
+// 索引读取：flags bit0 = UINT16 时按 uint 字拆半读（MeshUpload 4 字节补零对齐，
+// 体素化 compute uint 字读同口径）——按 uint 直读 16 位索引会拿到垃圾顶点号，
+// buffer_reference 越界读不受 robust buffer access 保护，直接设备丢失
+uint fetchIndex(IndexBlock ib, uint i, uint flags) {
+    if ((flags & 1u) != 0u) {
+        uint word = ib.indices[i >> 1u];
+        return (word >> ((i & 1u) * 16u)) & 0xFFFFu;
     }
-    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return vec4(0.0);
+    return ib.indices[i];
+}
+
+vec3 fetchInterpolatedNormal(MaterialProxy proxy, uint primitiveIndex, vec2 bary, mat4x3 objToWorld) {
+    if (proxy.meta.y == 0xFFFFFFFFu) {
+        return vec3(0.0);   // 无 NORMAL 属性：caller 回退 -dir
     }
-    ivec2 spx = ivec2(uv * vec2(textureSize(uWorldPos, 0)));
-    vec4 s = texelFetch(uWorldPos, spx, 0);   // 最近纹素：同一面本身重合，不做插值
-    if (s.w < 0.5 || distance(s.xyz, p) > 0.3) {
-        return vec4(0.0);
-    }
-    return vec4(uv, 0.0, 1.0);
+    IndexBlock ib = IndexBlock(proxy.indexAddr);
+    VertexBlock vb = VertexBlock(proxy.vertexAddr);
+    uint i0 = fetchIndex(ib, primitiveIndex * 3u, proxy.meta.w);
+    uint i1 = fetchIndex(ib, primitiveIndex * 3u + 1u, proxy.meta.w);
+    uint i2 = fetchIndex(ib, primitiveIndex * 3u + 2u, proxy.meta.w);
+    uint strideF = proxy.meta.x / 4u;               // stride 字节 → float 数
+    uint normalOffF = proxy.meta.y / 4u;            // 字节偏移 → float 偏移
+    float b0 = 1.0 - bary.x - bary.y;
+    vec3 n0 = vec3(vb.values[i0 * strideF + normalOffF],
+                   vb.values[i0 * strideF + normalOffF + 1u],
+                   vb.values[i0 * strideF + normalOffF + 2u]);
+    vec3 n1 = vec3(vb.values[i1 * strideF + normalOffF],
+                   vb.values[i1 * strideF + normalOffF + 1u],
+                   vb.values[i1 * strideF + normalOffF + 2u]);
+    vec3 n2 = vec3(vb.values[i2 * strideF + normalOffF],
+                   vb.values[i2 * strideF + normalOffF + 1u],
+                   vb.values[i2 * strideF + normalOffF + 2u]);
+    vec3 objectN = normalize(n0 * b0 + n1 * bary.x + n2 * bary.y);
+    return normalize(mat3(objToWorld) * objectN);
 }
 
 void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uGi);
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= size.x || px.y >= size.y) {
+    if (pixel.x >= size.x || pixel.y >= size.y) {
         return;
     }
-
-    vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    vec4 wp = texture(uWorldPos, uv);
-    if (wp.w < 0.5) {
-        imageStore(uGi, px, vec4(0.0));   // 背景：间接光按黑（天空本体会被 skybox 覆盖）
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec3 worldPos = texture(gbufferWorldPos, uv).xyz;
+    vec3 normal = texture(gbufferNormal, uv).xyz;
+    if (dot(normal, normal) < 1e-6) {
+        // 无几何像素：直出环境项（天空背景也拿基础 GI，避免黑帧）
+        imageStore(uGi, pixel, vec4(ambientRadiance.rgb, 0.0));
         return;
     }
+    normal = normalize(normal);
+    vec3 origin = worldPos + normal * params.w;
+    float maxDist = params.y;
 
-    vec3 n = normalize(texture(uNormal, uv).xyz);
-    vec3 origin = wp.xyz + n * pc.params.w;
-    int spp = max(int(pc.params.x), 1);
-    float tmax = pc.params.y;
-    // 逐像素 × 逐帧抖动（Cranley–Patterson 旋转）：同一组 Hammersley 分层样本按像素/帧
-    // 整体平移，半球覆盖随时域累积真正展开。原「frameShift 旋转索引起点」是空操作——
-    // (i+s)%spp 只重排同一组方向、集合不变：跨帧零新样本且全屏像素同方向，命中/打空
-    // 边界在墙面上结成结构化弧带、降噪也抹不掉（2026-11-28 实锤）。帧号取模防精度损失
-    float frame = mod(pc.params.z, 1024.0);
-    vec2 jitter = vec2(hash12(vec2(px) + frame * 17.0),
-                       hash12(vec2(px) + frame * 29.0 + 137.0));
-    // 指向光源的单位方向（命中点 ndl 用同一份）
-    vec3 L = normalize(pc.lightDir.xyz);
-
-    vec3 acc = vec3(0.0);
+    // ─── 半球 SPP 方向锥采样：方位角/极径逐帧独立随机（pcg3，帧间零相关） ───
+    int spp = int(params.x);
+    uint fseed = uint(max(params.z, 0.0));
+    vec3 radiance = vec3(0.0);
+    float hitDistSum = 0.0;
+    int hitCount = 0;
     for (int i = 0; i < spp; i++) {
-        vec2 u = fract(hammersley(i, spp) + jitter);
-        vec3 dir = cosineHemisphere(u, n);
-
+        uint s = uint(i);
+        float u1 = rand3(pixel, fseed, s * 2u);
+        float u2 = rand3(pixel, fseed, s * 2u + 1u);
+        vec3 dir = coneDirection(normal, u1, u2, cos(radians(60.0)));
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, uTlas, gl_RayFlagsOpaqueEXT, CULL_LIGHT_OCCLUDER,
-                origin, 0.0, dir, tmax);
+        rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT,
+                              0x01, origin, 0.0, dir, maxDist);
         while (rayQueryProceedEXT(q)) {
         }
-
-        if (rayQueryGetIntersectionTypeEXT(q, true)
-                != gl_RayQueryCommittedIntersectionNoneEXT) {
-            vec3 hit = origin + dir * rayQueryGetIntersectionTEXT(q, true);
-            vec4 s = projectToScreen(hit);
-            vec3 albedo = vec3(FALLBACK_ALBEDO);
-            vec3 nHit = -dir;   // 屏外命中的法线近似：背向来向（保守，避免过亮）
-            if (s.w > 0.5) {
-                vec4 a = texture(uAlbedo, s.xy);
-                if (a.a > 0.5) {
-                    albedo = a.rgb;
-                }
-                vec3 nh = texture(uNormal, s.xy).xyz;
-                if (dot(nh, nh) > 1e-6) {
-                    nHit = normalize(nh);
-                }
+        if (rayQueryGetIntersectionTypeEXT(q, true) !=
+                gl_RayQueryCommittedIntersectionNoneEXT) {
+            // ─── 命中：L1 恒定光照（主光 ndl + 遮挡 + 环境项）───
+            float hitT = rayQueryGetIntersectionTEXT(q, true);
+            vec3 hitPos = origin + dir * hitT;
+            uint proxyIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+            proxyIndex = min(proxyIndex, counts.x - 1u);
+            MaterialProxy proxy = proxies[proxyIndex];
+            // 命中点法线：L2a 顶点插值（无 NORMAL 属性回退 -dir）
+            vec3 hitNormal = fetchInterpolatedNormal(proxy,
+                    rayQueryGetIntersectionPrimitiveIndexEXT(q, true),
+                    rayQueryGetIntersectionBarycentricsEXT(q, true),
+                    rayQueryGetIntersectionObjectToWorldEXT(q, true));
+            if (dot(hitNormal, hitNormal) < 1e-6) {
+                hitNormal = -dir;
             }
-            // 命中点辐照度 = 环境 + 主光（朝阳命中补二次可见性射线，遮挡则太阳项归零）
-            vec3 irr = pc.ambientRad.rgb;
-            if (pc.sunRad.w > 0.5) {
-                float ndlHit = max(dot(nHit, L), 0.0);
-                if (ndlHit > 0.0 && sunVisible(hit, nHit, L)) {
-                    irr += pc.sunRad.rgb * ndlHit;
-                }
+            // 主光遮挡（any-hit 终结；tMax 与 RT 阴影同口径 lightDir.w = 150）
+            float sunVis = 1.0;
+            rayQueryEXT sq;
+            vec3 so = hitPos + hitNormal * params.w;
+            rayQueryInitializeEXT(sq, tlas,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                  0x01, so, 0.0, lightDir.xyz, lightDir.w);
+            while (rayQueryProceedEXT(sq)) {
             }
-            acc += albedo * irr;
+            if (rayQueryGetIntersectionTypeEXT(sq, true) !=
+                    gl_RayQueryCommittedIntersectionNoneEXT) {
+                sunVis = 0.0;
+            }
+            // L1 恒定光照近似：Lambert 主光 + 环境项（材质粗糙度/金属度无消费）
+            float ndl = max(0.0, dot(hitNormal, lightDir.xyz));
+            vec3 hitColor = sunRadiance.rgb * sunRadiance.w * ndl * sunVis
+                          + ambientRadiance.rgb;
+            // 入射余弦：双面命中兼容（back face 取绝对值，盒类薄壁不黑）
+            radiance += hitColor * proxy.baseColor.rgb
+                      * abs(dot(hitNormal, dir));
+            hitDistSum += hitT;
+            hitCount++;
         } else {
-            acc += pc.ambientRad.rgb;   // 打空 = 通向天空，贡献天光
+            // 打空 = 该方向通向天空：按天光辐照度计入（2026-11-28 四修）。原实现 miss
+            // 完全不累加——暗区（盒内纯间接光，多数方向打空）可见的就只剩「是否命中
+            // 红墙」的二值跳变，单帧方差极大、时域累积压不动，呈「水流」。天光项让每条
+            // 射线都有贡献，方差骤降；方向已在法线半球内，余弦恒正
+            radiance += ambientRadiance.rgb * max(0.0, dot(normal, dir));
         }
     }
-
-    imageStore(uGi, px, vec4(acc / float(spp), 1.0));
+    vec3 outColor = radiance / float(spp);
+    float avgHitT = hitCount > 0 ? hitDistSum / float(hitCount) : 0.0;
+    imageStore(uGi, pixel, vec4(outColor, avgHitT));
 }

@@ -35,6 +35,20 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+// 整数 pcg hash（2026-11-28 八修）：帧号当同量平移喂 hash12 会让相邻帧的随机场变成
+// 同一图案的平移副本（0.1031 周期 ≈ 9.7，每次 +17 ≈ 18% 周期），逐帧累积留下方向性
+// 残影；螺旋相位改整数 pcg 后帧间真正独立
+uint pcg3(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand3(ivec2 p, uint f, uint k) {
+    uint v = (uint(p.x) * 1973u) ^ (uint(p.y) * 9277u) ^ (f * 26699u) ^ (k * 4317u);
+    return float(pcg3(v)) / 4294967295.0;
+}
+
 const float PI = 3.14159265359;
 // 光源角半径（弧度，风格化取值；物理太阳 ≈0.005）：半影宽度 = 遮挡距离 × tan(SUN_CONE)，
 // 时域累积后近遮挡边缘锐、远遮挡柔（接触硬化）
@@ -58,33 +72,47 @@ void main() {
     // 起点偏移（防自交）：沿世界法线推一段 + 沿光方向推一小段。只沿光方向推，薄面/掠射
     // 表面仍会自交；只沿法线推，法线背向光源时会把起点推进几何里。两者叠加最稳。
     vec3 n = normalize(texture(uNormal, uv).xyz);
-    // 光源锥内方向抖动（REND-23-F）：起点不动（起点位移会在掠射足迹下跨越几何、阴影
-    // 异常扩大，已实锤作废），方向在角半径锥内逐帧随机——时域累积 = 接触硬化软阴影
-    float frame = mod(pc.params.w, 1024.0);
-    vec2 rnd = vec2(hash12(vec2(px) + frame * 17.0),
-                    hash12(vec2(px) + frame * 29.0 + 137.0));
+    // 光源锥内 8 tap 黄金角螺旋采样（REND-23-F）：起点不动（起点位移会在掠射足迹下
+    // 跨越几何、阴影异常扩大，已实锤作废），方向在角半径锥内按螺旋铺满——单帧即
+    // 灰阶半影（8 级），raw 方差降 8 倍；相位逐帧轮换，静止帧经 B8 时域累积继续细化
+    // 相位只依赖像素、不依赖帧序号（2026-11-28 九修）：8 tap 是稀疏覆盖的空间平均，
+    // 相位一旦逐帧轮换，其被覆盖比例就在锥内随旋转小幅波动——时域累积把这串波动积成
+    // 缓慢流动的水纹（半影覆盖处的暗区 SNR 最低，所以只在盒内阴影区看见）。固定在每
+    // 像素一个随机相位后，raw 对静止场景完全确定，时间维度零波动。
+    float rotation = rand3(px, 0u, 0u) * 2.0 * PI;
     vec3 up = abs(dir.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
     vec3 tx = normalize(cross(up, dir));
     vec3 ty = cross(dir, tx);
-    float ang = 2.0 * PI * rnd.x;
-    float rad = sqrt(rnd.y) * SUN_CONE;
-    vec3 jdir = normalize(dir + (tx * cos(ang) + ty * sin(ang)) * rad);
-    vec3 origin = wp.xyz + n * pc.params.y + jdir * pc.params.z;
 
     // cull mask 位 0 = 光传输遮挡者（不透明且 castShadow——与 CSM 施法者口径一致，
     // RayTracingScene.MASK_LIGHT_OCCLUDER；透明/castShadow=false 不投影）
     const uint CULL_LIGHT_OCCLUDER = 0x01;
+    // 锥内螺旋采样数：8 → 16（2026-11-28 十三修）。相位固定后单帧值完全确定，temporal
+    // 不再有增益（静止时每帧 raw 相同，累积即该值），所以半影的空间量化只能靠 tap 数
+    // 来压——8 tap 只有 8 级灰度、逐像素随机相位看起来就是「阴影边一片噪点」；
+    // 16 tap 给 16 级，配合双线性上采样后阶梯基本不可辨
+    const int TAPS = 16;
+    const float GOLDEN_ANGLE = 2.39996323;   // 黄金角 ≈137.5°：相邻 tap 极角互质、锥面铺满均匀
 
-    rayQueryEXT query;
-    rayQueryInitializeEXT(query, uTlas, gl_RayFlagsOpaqueEXT, CULL_LIGHT_OCCLUDER,
-            origin, 0.0, jdir, pc.params.x);
-    while (rayQueryProceedEXT(query)) {
-    }
+    float visSum = 0.0;
+    for (int i = 0; i < TAPS; i++) {
+        float f = float(i) + 0.5;
+        float ang = f * GOLDEN_ANGLE + rotation;
+        float rad = sqrt(f / float(TAPS)) * SUN_CONE;
+        vec3 jdir = normalize(dir + (tx * cos(ang) + ty * sin(ang)) * rad);
+        vec3 origin = wp.xyz + n * pc.params.y + jdir * pc.params.z;
 
-    // Opaque 标志下未命中 = None；命中三角形/AABB 一律判遮挡
-    float visibility = 1.0;
-    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-        visibility = 0.0;
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, uTlas, gl_RayFlagsOpaqueEXT, CULL_LIGHT_OCCLUDER,
+                origin, 0.0, jdir, pc.params.x);
+        while (rayQueryProceedEXT(query)) {
+        }
+        // Opaque 标志下未命中 = None；命中三角形/AABB 一律判遮挡
+        if (rayQueryGetIntersectionTypeEXT(query, true) ==
+                gl_RayQueryCommittedIntersectionNoneEXT) {
+            visSum += 1.0;
+        }
     }
+    float visibility = visSum / float(TAPS);
     imageStore(uVisibility, px, vec4(vec3(visibility), 1.0));
 }

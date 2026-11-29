@@ -328,6 +328,45 @@ public class Mesh extends AbsAsset {
         return layout;
     }
 
+    // ═══ 光追代理（Lumen-lite L2，render.rt 消费——顶点/索引缓冲 buffer_reference 直读用） ═══
+
+    /** 顶点缓冲设备地址（上传后可用；创建即挂 SHADER_DEVICE_ADDRESS） */
+    public long vertexBufferDeviceAddress() {
+        checkUploaded();
+        return vertexBuffer.deviceAddress();
+    }
+
+    /** 索引缓冲设备地址（上传后可用；UINT32 索引，与 BLAS 构建输入同一口径） */
+    public long indexBufferDeviceAddress() {
+        checkUploaded();
+        return indexBuffer.deviceAddress();
+    }
+
+    /** 顶点 stride（字节，全 FLOAT 紧凑排列，上传后可用） */
+    public int vertexStride() {
+        checkUploaded();
+        return layout.stride();
+    }
+
+    /** 指定内置属性在顶点缓冲里的字节偏移（-1 = 无该属性，上传后可用） */
+    public int attributeByteOffset(VertexAttribute attribute) {
+        checkUploaded();
+        List<MeshAttributeData> canonical = canonicalAttributes();
+        List<VertexLayout.Attribute> attrs = layout.attributes();
+        for (int i = 0; i < canonical.size(); i++) {
+            if (canonical.get(i).getName().equals(attribute.name())) {
+                return attrs.get(i).offset();
+            }
+        }
+        return -1;
+    }
+
+    /** 索引缓冲是否 16 位（buffer_reference 直读时按 uint 字拆半；体素化 compute uint 字读同口径） */
+    public boolean indexIsUint16() {
+        checkUploaded();
+        return indexType == IndexType.UINT16;
+    }
+
     /** 顶点数（上传前也可由 POSITION 推得） */
     public int vertexCount() {
         float[] positions = positions();

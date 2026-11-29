@@ -152,6 +152,19 @@ public final class RenderingSystem implements AutoCloseable {
     /** 光追 GI 默认档（百分比）：100 = 全替换环境项；下调即与常量环境项混合 */
     public static final int RTGI_DEFAULT_PERCENT = 100;
 
+    /**
+     * 单链旁路开关（2026-11-28 排障用）：{@code --rtGiOff} / {@code --rtReflectOff} 分别
+     * 把 GI / 反射的混合系数强制为 0（Pass 照常派发、纹理照常存在，只让着色端不采）。
+     *
+     * <p>既有 {@code --rtDenoiseBypass} 是三链同关，无法区分「水流」出自 GI 还是反射——
+     * 暗区直射光为零时，反射项（refl × Fresnel）在画面中的相对占比最大，只靠降噪链
+     * 开关容易把反射链的问题误判成 GI 链。</p>
+     */
+    private static final boolean RTGI_OFF = cn.donting.javelin.core.LaunchArgs
+            .getBoolean("rtGiOff", false);
+    private static final boolean RT_REFLECT_OFF = cn.donting.javelin.core.LaunchArgs
+            .getBoolean("rtReflectOff", false);
+
     /** 光追反射最大射线距离（世界单位；远大于 GI——镜子里能看到整条走廊的尽头） */
     public static final float RT_REFLECT_MAX_DISTANCE = 100.0f;
     /** 光追反射默认档（百分比）：100 = 全量环境镜面；0 = 关（PBR 只剩直接光高光） */
@@ -386,6 +399,10 @@ public final class RenderingSystem implements AutoCloseable {
     private final Map<String, Texture> rtDenoiseHistOtherIndex = new HashMap<>();
     // 每视口光追降噪 ATrous 中转图（P4-06 B8；RGBA16F 半分辨率，key = cameraName#用途）
     private final Map<String, Texture> rtDenoiseScratchTextures = new HashMap<>();
+    // 每视口 GI 辐照度缓存（Lumen-lite screen-space radiance cache）：1/16 分辨率 RGBA16F
+    // ping-pong（key = cameraName#0/1）。时序状态只在这层低分格子上维护——一个格子覆盖
+    // 16×16 全分辨率像素，相邻像素共享同一格值，累积漂移因此在空间上同步
+    private final Map<String, Texture> rtgiLowTextures = new HashMap<>();
     // 每视口 HDR 场景颜色（后处理链非空时，Engine_PostProcess_Design §3.3；惰性创建）
     private final Map<String, Texture> lightingRtTextures = new HashMap<>();
     // 每视口后处理中间 RT（链内非首尾节点输出，§3.4；key = cameraName#节点序）
@@ -880,6 +897,24 @@ public final class RenderingSystem implements AutoCloseable {
         return rtgiSampler;
     }
 
+    /**
+     * 每视口 GI 辐照度缓存（Lumen-lite）：1/16 分辨率 RGBA16F ping-pong 代。
+     *
+     * <p>时序累积只在低分格子上维护——一个格子覆盖 16×16 全分辨率像素，相邻像素共享
+     * 同一格值 ⇒ 累积漂移在空间上同步，不再呈现「各自漂移的邻居拼成流动纹理」
+     * （Vulkan_Pitfalls #63）。像素值由格值双线性插值（{@link #rtgiSampler} LINEAR）得到，
+     * 分辨率关系比 GI 半分辨率图低 8 倍。</p>
+     *
+     * @param cameraName 视口名
+     * @param index      ping-pong 代（0/1，调用方按帧奇偶交替）
+     */
+    public Texture rtgiLowFor(String cameraName, int index) {
+        return rtgiLowTextures.computeIfAbsent(cameraName + "#" + index,
+                n -> device.createTexture(TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
+                        Math.max(1, depthWidth / 16), Math.max(1, depthHeight / 16),
+                        Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
+    }
+
     /** 光追 GI 混合系数（百分比）：0 = 关（纯常量环境项），100 = 全替换，中间与旧值混合 */
     public void setRtgiMode(int percent) {
         this.rtgiMode = (percent <= 0 || !device.rayQueryEnabled())
@@ -995,6 +1030,21 @@ public final class RenderingSystem implements AutoCloseable {
     public long rtPrevFrameFor(String cameraName) {
         TaaHistory history = taaHistories.get(cameraName);
         return history == null ? Long.MIN_VALUE : history.prevFrame;
+    }
+
+    /**
+     * 上帧 TAA 抖动偏移（像素，P4-06 B8 六修）：RT 降噪 temporal 的重投影补偿量。
+     *
+     * <p>G-Buffer 的 worldPos 取自抖动后的采样点，直接重投影得到的是「上帧抖动后」的
+     * 屏幕位置；减掉本偏移才落回上帧历史纹素的网格。不补偿会让静止帧的重投影点随
+     * Halton 相位逐帧摆动，NEAREST 取到累积年龄不同的邻纹素，输出呈结构化斑块。</p>
+     *
+     * @return {@code (x, y)} 像素偏移；未收集过该相机返回 {@code (0, 0)}
+     */
+    public void rtPrevJitterFor(String cameraName, float[] out) {
+        TaaHistory history = taaHistories.get(cameraName);
+        out[0] = history == null ? 0.0f : history.prevAppliedJitter[0];
+        out[1] = history == null ? 0.0f : history.prevAppliedJitter[1];
     }
 
     /**
@@ -1838,14 +1888,14 @@ public final class RenderingSystem implements AutoCloseable {
         // rtgiParams（@688，P4-06 B7）：x = GI 混合系数（0 关 / 1 全替换环境项）/ y = tMax（GI 有效半径）/
         // z,w = 全 backbuffer 尺寸（着色端按 gl_FragCoord 1:1 采样半分辨率 GI 图，同 rtParams 的口径）
         // x 用 rtgiFill（上一帧派发确认）：Pass 未派发时图是初始值，按档位替换环境项会全黑
-        lightingPack.putFloat(rtgiFill / 100.0f)
+        lightingPack.putFloat(RTGI_OFF ? 0.0f : rtgiFill / 100.0f)
                 .putFloat(RTGI_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));
         // reflectParams（@704，P4-06 B9）：x = 反射强度系数（0 关 / 1 全量）/ y = tMax /
         // z,w = 全 backbuffer 尺寸（同 rtParams 口径，按 gl_FragCoord 1:1 采半分辨率图）
         // x 用 rtReflectFill（上一帧派发确认）：Pass 未派发时图是初始值，按档位叠镜面会黑白块
-        lightingPack.putFloat(rtReflectFill / 100.0f)
+        lightingPack.putFloat(RT_REFLECT_OFF ? 0.0f : rtReflectFill / 100.0f)
                 .putFloat(RT_REFLECT_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));
@@ -2314,6 +2364,10 @@ public final class RenderingSystem implements AutoCloseable {
                 ? 0.0f
                 : Math.max(0.25f, 2.5f - 2.0f * cam.speedRejection());
         Matrix4f effective = raw;
+        // 抖动滚代：本帧开算前把 appliedJitter 推入 prev（RT 降噪 temporal 重投影要按
+        // 上帧抖动量把落点减回去——wp 取自抖动后 G-Buffer，不减会让重投影点逐帧摆动）
+        history.prevAppliedJitter[0] = history.appliedJitter[0];
+        history.prevAppliedJitter[1] = history.appliedJitter[1];
         // 抖动按相机：本视口启用 TAA 且未移动才抖（相机关闭时整幅不抖，链路照常直出）
         if (taaJitterEnabled && history.taaEnabled && !moved) {
             taaJitterPixels(frameIndex, TAA_JITTER_SCALE, jitterPixel);
@@ -2414,6 +2468,7 @@ public final class RenderingSystem implements AutoCloseable {
             disposeAll(rtDenoiseHistTextures);
             rtDenoiseHistOtherIndex.clear();
             disposeAll(rtDenoiseScratchTextures);
+            disposeAll(rtgiLowTextures);
             disposeAll(lightingRtTextures);
             disposeAll(postRtTextures);
             disposeAll(bloomRtTextures);
@@ -2586,6 +2641,7 @@ public final class RenderingSystem implements AutoCloseable {
         disposeAll(rtDenoiseHistTextures);
         rtDenoiseHistOtherIndex.clear();
         disposeAll(rtDenoiseScratchTextures);
+        disposeAll(rtgiLowTextures);
         disposeAll(lightingRtTextures);
         disposeAll(postRtTextures);
         disposeAll(bloomRtTextures);
@@ -2700,6 +2756,8 @@ public final class RenderingSystem implements AutoCloseable {
         boolean prevTaaEnabled;
         /** 本帧实际施加的抖动像素偏移（启用且未移动才非 0；copy 去抖按它平移） */
         final float[] appliedJitter = new float[2];
+        /** 上一帧实际施加的抖动像素偏移（{@link #rtPrevJitterFor}：RT 降噪重投影补偿） */
+        final float[] prevAppliedJitter = new float[2];
         /** 本帧生效的抗锯齿参数快照（相机设置） */
         float sharpenStrength;
         float historySharpening = 1.0f;
