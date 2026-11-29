@@ -50,6 +50,9 @@ public enum Format {
     /** RGBA 四通道 16 位半精度浮点（HDR 渲染目标） */
     R16G16B16A16_SFLOAT,    // VK_FORMAT_R16G16B16A16_SFLOAT
 
+    /** RGB 打包浮点（R11/G11/B10，无 alpha；VK 名自 MSB 起 B10G11R11——分量序即 R11/G11/B10；HDR 小体积 HDRR 目标，Lumen emissive 捕获层用） */
+    R11G11B10_UFLOAT,       // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+
     /** 单通道 16 位无符号整数 */
     R16_UINT,               // VK_FORMAT_R16_UINT
     /** 单通道 16 位有符号整数 */
@@ -136,7 +139,7 @@ public enum Format {
             case R8G8_UNORM, R8G8_SNORM, R8G8_UINT, R8G8_SINT,
                  R16_SFLOAT, R16_UINT, R16_SINT, D16_UNORM -> 2;
             case R8G8B8A8_UNORM, R8G8B8A8_SNORM, R8G8B8A8_UINT, R8G8B8A8_SINT, R8G8B8A8_SRGB,
-                 B8G8R8A8_UNORM, B8G8R8A8_SRGB,
+                 B8G8R8A8_UNORM, B8G8R8A8_SRGB, R11G11B10_UFLOAT,
                  R16G16_SFLOAT, R16G16_UINT, R16G16_SINT,
                  R32_SFLOAT, R32_UINT, R32_SINT,
                  D32_SFLOAT, D24_UNORM_S8_UINT -> 4;

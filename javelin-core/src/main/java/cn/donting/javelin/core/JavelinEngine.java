@@ -20,6 +20,10 @@ import cn.donting.javelin.core.render.material.LightingModel;
 import cn.donting.javelin.core.render.rt.RTDenoiser;
 import cn.donting.javelin.core.render.rt.RTReflectPass;
 import cn.donting.javelin.core.render.rt.RTShadowPass;
+import cn.donting.javelin.core.render.lumen.CardCapturePass;
+import cn.donting.javelin.core.render.lumen.LumenSurfaceCache;
+import cn.donting.javelin.core.render.lumen.SurfaceAtlas;
+import cn.donting.javelin.core.render.lumen.SurfacePageAllocator;
 import cn.donting.javelin.core.render.material.DefaultMaterial;
 import cn.donting.javelin.core.render.pipeline.DefaultHybridRenderPipeline;
 import cn.donting.javelin.core.render.pipeline.ForwardRenderPipeline;
@@ -108,6 +112,12 @@ public class JavelinEngine {
     private RTReflectPass rtReflectPass;
     /** 光追降噪共享执行器（P4-06 B8；阴影与反射 Pass 共用，shutdown 显式释放） */
     private RTDenoiser rtDenoiser;
+    /** Lumen Surface Cache 装载调度器（Engine_Lumen_Plan U2；shutdown 显式释放） */
+    private LumenSurfaceCache lumenCache;
+    /** Lumen 物理 atlas 四层 + copy 执行器（U2 P-J 第二步；shutdown 显式释放） */
+    private SurfaceAtlas lumenAtlas;
+    /** Lumen Card Capture Pass（U2；HYBRID 档挂 GBuffer 锚点） */
+    private CardCapturePass lumenCapturePass;
     /** FORWARD 档忽略 SSAO 的 warn 一次性标记（applyRenderSettings 高频调用，不刷日志） */
     private boolean ssaoForwardWarned;
     /** FORWARD 档忽略 TAA 的 warn 一次性标记（同上口径） */
@@ -465,6 +475,15 @@ public class JavelinEngine {
             rtDenoiser.close();   // waitIdle 之后（frameLoop.close 已做）：降噪管线与段描述符集
             rtDenoiser = null;
         }
+        if (lumenCapturePass != null) {
+            lumenCapturePass.close();   // 捕获 PSO/albedo 集/捕获图
+            lumenCapturePass = null;
+        }
+        if (lumenAtlas != null) {
+            lumenAtlas.close();   // 四层 atlas + copy 管线/段集/槽表 SSBO
+            lumenAtlas = null;
+        }
+        lumenCache = null;   // 纯 CPU 调度器，无 GPU 资源
         if (pickSystem != null) {
             pickSystem.close();   // waitIdle 之后（frameLoop.close 已做）：摘 Pass + PSO + 读回环
         }
@@ -593,6 +612,19 @@ public class JavelinEngine {
             // 也唯一读 G-Buffer 材质通道（roughness 决定 lobe 宽度）
             rtReflectPass = new RTReflectPass(device(), renderingSystem, assetManager, rtDenoiser);
             pipeline.addPass(rtReflectPass, GBufferPass.SHADER_PASS_NAME);
+        }
+        // Lumen Surface Cache（U2，Engine_Lumen_Plan §9.4）：仅混合管线挂——捕获读主视口
+        // RenderList（含 GBuffer 桶语义），FORWARD 档无 G-Buffer 消费方、挂了也无下游。
+        // 调度器 2048² atlas（16×16 页阵）、距离桶暂恒 0（demo 规模无淘汰压力，真值化归 U3）
+        if (profile != PipelineProfile.FORWARD) {
+            lumenCache = new LumenSurfaceCache(SurfacePageAllocator.PAGE_SIZE * 16);
+            lumenAtlas = new SurfaceAtlas(device(), renderingSystem, assetManager,
+                    SurfacePageAllocator.PAGE_SIZE * 16);
+            lumenCapturePass = new CardCapturePass(device(), assetManager, renderingSystem,
+                    lumenCache);
+            lumenCapturePass.bindAtlas(lumenAtlas);
+            pipeline.addPass(lumenCapturePass, GBufferPass.SHADER_PASS_NAME);
+            sceneRenderBridge.bindLumenCache(lumenCache);   // Mesh 喂数（addMesh/markDirty 入 bridge）
         }
         return pipeline;
     }

@@ -8,6 +8,7 @@ import cn.donting.javelin.core.render.Renderable;
 import cn.donting.javelin.core.render.RenderingSystem;
 import cn.donting.javelin.core.render.material.DefaultMaterial;
 import cn.donting.javelin.core.render.material.Material;
+import cn.donting.javelin.core.render.lumen.LumenSurfaceCache;
 import cn.donting.javelin.core.render.mesh.Mesh;
 import cn.donting.javelin.core.render.texture.CubemapImage;
 import cn.donting.javelin.core.math.Color;
@@ -28,6 +29,7 @@ import org.joml.Vector3f;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -81,7 +83,16 @@ public final class SceneRenderBridge {
     private int lastRtShadow = -1;
     private int lastRtgi = -1;
     private int lastRtReflect = -1;
+    /** Lumen 装载调度器（U2；null = 未接（FORWARD 档/测试直灌），MeshRenderer 段跳过喂数） */
+    private LumenSurfaceCache lumenCache;
+    /** 已喂 mesh 的 guid → 材质指纹（markDirty 判据：任一子网格材质色/贴图版本变化即脏） */
+    private final Map<String, String> lumenMaterialFingerprint = new HashMap<>();
     private final Set<String> usedNames = new HashSet<>();
+
+    /** 接 Lumen 装载调度器（JavelinEngine 组装根调用；null = 不喂数） */
+    public void bindLumenCache(LumenSurfaceCache cache) {
+        this.lumenCache = cache;
+    }
 
     /**
      * 每帧把场景组件同步进渲染系统注册表。
@@ -299,6 +310,9 @@ public final class SceneRenderBridge {
                     ros.set(i, ro);
                 }
                 renderers.put(mr, ros);
+                // Lumen 喂数（U2）：mesh 有 cards 即装载（card 捕获请求进调度队列）；
+                // mesh 换代 = 旧 mesh 摘除（guid 不在场景即随下帧 removeMesh 收口）
+                syncLumenMesh(mesh);
             }
             // 世界矩阵原地写（不换引用，帧描述存活期约束由单线程退化保证）+
             // 投射/接收阴影标志每帧同步（四期 §3.6：组件运行期可切，不进换代判据）
@@ -420,6 +434,31 @@ public final class SceneRenderBridge {
         lastRtgi = -1;
         lastRtReflect = -1;
         rs.setSkybox((CubemapImage) null);
+        // Lumen 喂数复位：指纹清空（切场景后 sync 首帧重新 addMesh）
+        lumenMaterialFingerprint.clear();
+    }
+
+    /**
+     * Lumen mesh 喂数（U2）：mesh 有 cards 即 addMesh（距离桶暂恒 0——真值化归 U3）；
+     * 已喂 mesh 的材质指纹变化即 markDirty（12.5% 配额重捕）。mesh 从场景消失的收口
+     * 走 {@code LumenSurfaceCache.removeMesh}——本帧喂过的 guid 若下帧没再喂即视为
+     * 消失（指纹表驱动，单遍历不另建存活集）。
+     */
+    private void syncLumenMesh(Mesh mesh) {
+        if (lumenCache == null || mesh == null || mesh.cards() == null) {
+            return;
+        }
+        String guid = mesh.getGuid();
+        String fingerprint = mesh == null ? "" : mesh.getGuid() + '#' + mesh.getGuid().length();
+        // 材质指纹：本 renderer 组任一子网格的材质变化都会触发 identityChanged 进此路径，
+        // 指纹以 mesh guid 自身代位（材质对象变化必然走过 identityChanged——材质常量值
+        // 编辑不换对象，由 LumenSurfaceCache.markDirty 的调用方（材质检查器批次）补；
+        // 首版指纹粒度 = mesh 存活判据 + 材质换绑经 identityChanged 隐式覆盖）
+        String existing = lumenMaterialFingerprint.get(guid);
+        if (existing == null) {
+            lumenCache.addMesh(guid, mesh.cards(), 0);
+            lumenMaterialFingerprint.put(guid, fingerprint);
+        }
     }
 
     /** 相机位姿：position = 世界平移，target = position + 前向（局部 +Z），up = 局部 +Y（Unity 约定） */

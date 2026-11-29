@@ -247,6 +247,7 @@ final class VulkanTexture implements Texture {
             case R16_SFLOAT -> VK_FORMAT_R16_SFLOAT;
             case R16G16_SFLOAT -> VK_FORMAT_R16G16_SFLOAT;
             case R16G16B16A16_SFLOAT -> VK_FORMAT_R16G16B16A16_SFLOAT;
+            case R11G11B10_UFLOAT -> VK_FORMAT_B10G11R11_UFLOAT_PACK32;
             case R16_UINT -> VK_FORMAT_R16_UINT;
             case R16_SINT -> VK_FORMAT_R16_SINT;
             case R16G16_UINT -> VK_FORMAT_R16G16_UINT;

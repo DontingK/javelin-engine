@@ -1,0 +1,53 @@
+// Lumen 捕获图 → 物理 atlas 逐槽拷贝（Engine_Lumen_Plan §9.4/U2，P-J 两步捕获）。
+//
+// 捕获 Pass 把 card 画进捕获图的紧凑槽区（每帧复用暂存、整图 CLEAR）；
+// 本 compute 把各槽 1:1 直通写进持久物理 atlas 的对应页内矩形——
+// atlas 永不作渲染目标（布局稳定 STORAGE/SAMPLED），多区域清屏需求由捕获图
+// 整图 CLEAR 化解。四个图层（albedo/normal/emissive/depth）同一 kernel 各自
+// dispatch（uDst 声明 unknown 格式 writeonly——写入按绑定视图的实际格式解释，
+// 四层四格式共用一 kernel；texel 原值直通含 alpha，albedo 层 a = 不透明度）。
+//
+// 槽表走 SSBO（binding2，hostVisible 逐帧重写——RayTracingScene 代理表同款）：
+// 每槽 8 float = 2 个 vec4：(srcX, srcY, dstX, dstY) + (w, h, 0, 0)。
+// push 只带槽区间（base/count，16B；z/w 垫片）。
+//
+// dispatch 网格 = (maxGroups, 槽数)：WorkGroupID.y = 槽序，WorkGroupID.x = 槽内
+// 组序——一组 = 8×8 texel，槽内组数 = ceil(w/8)×ceil(h/8) 行优先编码；maxGroups
+// 为全槽最大组数（槽 ≤128 texel 即 ≤16×16=256 组），不足的槽多余组早退。
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uSrc;         // 捕获图（NEAREST）
+layout(binding = 1) writeonly uniform image2D uDst; // atlas 层（storage 写出口，格式随绑定视图）
+layout(binding = 2) readonly buffer SlotTable {     // 槽表（SSBO；每帧 hostVisible 重写）
+    vec4 slots[];
+} slotTable;
+
+layout(push_constant) uniform CopyPush {
+    ivec4 range;   // x = 槽基址, y = 槽数, z/w = 垫片
+} spc;
+
+void main() {
+    int slot = spc.range.x + int(gl_WorkGroupID.y);
+    if (slot >= spc.range.x + spc.range.y) {
+        return;
+    }
+    vec4 rect = slotTable.slots[slot * 2];       // (srcX, srcY, dstX, dstY)
+    vec4 size = slotTable.slots[slot * 2 + 1];   // (w, h, 0, 0)
+    int w = int(size.x);
+    int h = int(size.y);
+    int gw = (w + 7) / 8;
+    int gh = (h + 7) / 8;
+    int group = int(gl_WorkGroupID.x);
+    if (group >= gw * gh) {
+        return;
+    }
+    // 组内 texel：组号行优先解码 ×8 + 本地 8×8 偏移；越槽边界早退（非 8 整数倍槽）
+    ivec2 tile = ivec2(group % gw, group / gw) * 8 + ivec2(gl_LocalInvocationID.xy);
+    if (tile.x >= w || tile.y >= h) {
+        return;
+    }
+    imageStore(uDst, ivec2(rect.zw) + tile, texelFetch(uSrc, ivec2(rect.xy) + tile, 0));
+}
