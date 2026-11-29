@@ -2,6 +2,7 @@
 
 > 版本基准：`D:\Workspaces\java\UnrealEngine-release`（UE 5.8.4）。
 > 用途：为本引擎 Lumen-lite（`Engine_Lumen_Plan.md`）提供算法与工程口径的对照基准——只讲 UE 怎么做的、为什么这么做、哪些做法值得抄，不做「Lumen 好不好」的评价。
+> **勘误记录（2026-11-29，4 路源码复审）**：初稿四处硬伤已修——①构建算法是「体素化 + surfel 聚类」（§3.1/§3.2，非 AABB 六面投影）；②FinalLighting **单 mip、无 downsample pass**，选级走虚拟页 ResLevel（§4.1/§6.2）；③捕获 = 3 MRT + 硬件深度，无 coverage 图（§4.2）；④card 直接光阴影 = 光衰减 mask + 离屏追线位图，不采 CSM（§6.1）；另有探针时域默认关、辐照度默认八面体非 SH 等口径修正（§12 第 7 步）。对照表 §14 的 mip 相关行同步勘误。
 > **许可口径**：本档是「只读参照 + 算法理解」，不搬运 UE 源码（EULA 不开放给「自研引擎分发」这条路，逐条依据见 §17）；复刻任何细节须按本引擎实现方式重写，不得整段复制 `.cpp/.usf`。
 > 阅读约定：`R/` = `Engine/Source/Runtime/Renderer/Private/`，`L/` = `R/Lumen/`，`S/` = `Engine/Shaders/Private/Lumen/`，`M/` = `Engine/Source/Developer/MeshUtilities/Private/`。行号为 5.8.4 的实际行号，随版本会漂。
 
@@ -31,7 +32,7 @@ Lumen 不是「一个 GI Pass」，而是**一套与屏幕无关的世界空间�
 | `M/MeshCardRepresentationUtilities.cpp` | **构建期**：mesh → surfel 聚类 → card OBB + 分辨率（离线 DDC） |
 | `L/LumenSurfaceCacheFeedback.cpp` | GPU 采样反馈（哪些 page 被真正用到）压缩后回读 CPU |
 | `L/LumenSceneGPUDrivenUpdate.cpp` | 5.8 新：场景增删在 GPU 侧判定、回读只拿 op 列表 |
-| `L/LumenSceneLighting.cpp` | Surface Cache 光照调度：直接光 1/32、辐照度（radiosity）1/64、mip 下采样 |
+| `L/LumenSceneLighting.cpp` | Surface Cache 光照调度：直接光 texel 预算/32、辐照度（radiosity）/64（16 桶距离优先级直方图） |
 | `L/LumenSceneDirectLighting.cpp` + `S/LumenSceneDirectLighting.usf` + `S/LumenSceneDirectLighting.ush` + `S/SurfaceCache/` | card tile 灯光列表 + 逐 texel 阴影（距离场/硬件光追），随机版支持海量灯 |
 | `L/LumenRadiosity.cpp` + `S/Radiosity/*` | 多次弹射：在 card texel 上放半球探针，追射线，写 IndirectLightingAtlas |
 | `L/LumenRadianceCache.cpp/.h` | 世界空间探针 clipmap：mark / allocate / trace(预算) / filter / irradiance / mip / interpolate |
@@ -56,7 +57,7 @@ Lumen 不是「一个 GI Pass」，而是**一套与屏幕无关的世界空间�
 
 Lumen 要在「不知道相机、不知道着色点」的前提下存物体表面的辐照度，就必须先把**任意三角网格**压缩成一个**规则二维参数化**——因为 atlas 里只能存矩形图。card 就是「沿 6 个轴对齐方向把网格表面压扁成矩形贴图」的产物：每张 card 是一个带旋转的 OBB + 一个 2D 分辨率。
 
-代价（必须明说的先天缺陷）：只能表达 6 个轴向的投影面，斜切面/薄片/镂空全靠投影近似；card 之间的缝隙由深度测试 + 法线权重遮盖。
+代价（必须明说的先天缺陷）：card 面数有限（每 mesh 默认 12 张），复杂内腔/斜切面/薄片/镂空只能近似表达；card 之间的缝隙由深度测试 + 法线权重遮盖。**注意**：构建算法是体素化 + surfel 聚类（见 3.2），不是「AABB 六面投影」——后者只是植被类双面网格的退化路径。
 
 ### 3.2 构建算法（`M/MeshCardRepresentationUtilities.cpp`）
 
@@ -95,7 +96,7 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 | `AlbedoAtlas` / `NormalAtlas` / `EmissiveAtlas` / `DepthAtlas` | 捕获重采样后的材质 G-Buffer（另有 SrgbAlbedoAtlas / AlphaMaskAtlas） | 追踪命中后取材质、法线校正、深度遮挡测试、自发光 |
 | `DirectLightingAtlas` | 光源直接光（含阴影） | 最终光 = 直接 + 间接 |
 | `IndirectLightingAtlas` | radiosity 注入的辐照度（含天光） | 同上（`RadiosityNumFramesAccumulatedAtlas` 记录累积帧数） |
-| `FinalLightingAtlas` | 直接 + 间接，**带 mip 链**（同一张 RT 分配 mip） | **追踪命中直接采样这一张**，按锥半角选 mip |
+| `FinalLightingAtlas` | (直接 + 间接)×albedo/π + emissive（`CombineFinalLighting`，`S/SurfaceCache/LumenSurfaceCache.ush:50`），**单 mip 持久图**（`LumenSurfaceCache.cpp:253` 创建未设 NumMips） | **追踪命中直接采样这一张**；「选级」= 虚拟页 ResLevel（feedback 按锥宽 SampleRadius 算 `DesiredResLevel` 查页表，`LumenSurfaceCacheSampling.ush:160`），**不是纹理 mip 链 textureLod**——不存在 downsample pass，粗级 = 同 card 更低 ResLevel 的页 |
 | `DiffuseLightingAndSecondMomentHistoryAtlas` | 5.8：直接光的时域去噪历史（一阶 + 二阶矩） | 随机直接光（MegaLights）降噪 |
 
 另有两套并行的「高精度 surface cache」池（`HiResPageTable` / `HiResPageTableBuffer`），供近距离二次弹射/反射高精度使用；`bUseHiResSurfaceCache`。
@@ -105,8 +106,8 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 每帧只捕获有限量 page（`GLumenSceneCardCapturesPerFrame = 300`，`r.LumenScene.SurfaceCache.CardCapturesPerFrame`），流程：
 
 1. **选目标 page**：`FLumenSurfaceCacheRequest` 队列（`Allocate / Remove / Update` 三类），按距离 bucket + 反馈优先级排序；
-2. **绘制进捕获图**：每 page 一个 viewport，把该 card 覆盖的 mesh 用**材质自身的 shader**（`LumenCardVS/PS`，即 `LumenCardVertexShader.usf` / `LumenCardPixelShader.usf`）正交投影画进 `CardCaptureAtlas`——同时出 albedo / normal / emissive / depth / coverage 五张；
-3. **重采样 + 膨胀**：`LumenCardCS`（`LumenCardComputeShader.usf`）按 `CardCaptureAtlas` 做重采样（带 coverage 空洞填充/边距膨胀）写入 Surface Cache 物理页，这一步才是材质数据真正落地；
+2. **绘制进捕获图**：每 page 一个 viewport，把该 card 覆盖的 mesh 用**材质自身的 shader**（`LumenCardVS/PS`，即 `LumenCardVertexShader.usf` / `LumenCardPixelShader.usf`）正交投影画进 `CardCaptureAtlas`——**3 张 MRT + 硬件 DepthStencil**（`LumenSceneCardCapture.cpp:486`：albedo RGBA8（alpha=不透明度，无独立 coverage 图）、normal RGBA8（card 局部空间，进 atlas 压 BC5 成 RG8）、emissive R11G11B10F；深度由捕获 DepthStencil 转 G16 进 atlas）；
+3. **copy 进物理页**：先渲进中间捕获 atlas（尺寸 = 物理 atlas/√`CardCaptureFactor`），再 copy 写进 Surface Cache 物理页（`UpdateLumenSurfaceCacheAtlas`；可选 1-texel dilation，`DilationMode` 默认 0 = 关）——这一步才是材质数据真正落地；Nanite 网格走 compute（`LumenCardCS`）同输出；
 4. **预算**：每帧可捕获 texel 上限 = `SurfaceCacheTexels / CardCaptureFactor(64)`；其中 **12.5%**（`CardCaptureRefreshFraction`）留给「已存在的页重捕获」以刷新材质变化；
 5. **反馈驱动**：`LumenSurfaceCacheFeedback` 把 GPU 侧「本帧实际采样了哪些 page」压缩成 8 位 key + page 计数，回读后进 `FLumenSurfaceCacheFeedback::NumPageFrameRequested`，作为下一帧的捕获优先级——**这就是「看不见也照样有 GI」得以低成本维持的原因**。
 
@@ -116,7 +117,7 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 |------|----------|------|
 | 直接光 `RenderLumenSceneDirectLighting` | 1/32 页（`DirectLightingUpdateFactor = 32`） | 距离直方图（`Lumen::NumDistanceBuckets = 16`）分桶计数 |
 | 间接光 radiosity `RenderLumenSceneRadiosity` | 1/64 页 | 同上 + 探针收容优先级 |
-| mip 下采样 | 跟随被更新的 card | — |
+| （**无 mip 下采样任务**——FinalLighting 单 mip，粗级走页表 ResLevel，见 §4.1） | — | — |
 
 含义：一张远离相机/不被采样的 card，其直接光可能 30+ 帧才刷新一次。光源移动时看到的「延迟」来自这里，不是追踪。
 
@@ -153,19 +154,19 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 ### 6.1 直接光（`L/LumenSceneDirectLighting.cpp` + `S/LumenSceneDirectLighting.usf` + `S/LumenSceneDirectLightingSoftware/HardwareRayTracing.usf`）
 
 - **card tile = 8×8 texel**（`LumenCardCommon.ush:LUMEN_CARD_TILE_SIZE 8`），逐 tile 构建灯光列表：`r.LumenScene.DirectLighting.MaxLightsPerTile`（默认 **8**，可选 4/8/16/32），按强度×衰减排序取前 N；
-- 每 texel 求 `GetIrradianceForLight`（含矩形光支持），阴影来自：阴影图 / 距离场阴影 / 硬件光追（按 `Lumen::UseHardwareRayTracing`）+ `FShadowMaskRay`；
-- **重要优化**：tile 内先做 wave 级 `WaveActiveAllTrue` 判「全可见」或「全遮蔽」，整 tile 短路（`TileHasUniformVisibilityToLight`）——绝大多数贴近表面的 tile 走这一条；
+- 每 texel 求 `GetIrradianceForLight`（含矩形光支持），阴影来自：**光衰减 mask（距离衰减/light function/IES/体积云影，`LumenSceneDirectLightingShadowMask.usf`）标 incomplete → 离屏 SDF/HWRT 追线写 `ShadowMaskTiles` 位图（8bit/texel）**——card 路径**不采样 CSM/逐物体 shadow map**；另有 tile-灯一致可见性位图（`LumenCardTileShadowDownsampleFactor`：上轮整 tile 全同可见/全遮蔽则本轮每 2×2 quad 只追 1 线，`WaveActiveBitAnd`）；
+- **重要优化**：tile 内先做 wave 级 `WaveActiveAllTrue` 判「全可见」或「全遮蔽」，整 tile 短路（`TileHasUniformVisibilityToLight`，wave64 走 wave 原语、其余平台 groupshared 归约）——绝大多数贴近表面的 tile 走这一条；
 - **随机版**（`LumenSceneDirectLightingStochastic.inl`）：海量灯（MegaLights）时每 texel 随机取样 1 盏 + 权重估计，配合时域累积，避免 N 线性膨胀。
 
 ### 6.2 间接光 = Radiosity（多次弹射）（`L/LumenRadiosity.cpp`）
 
 这是 Lumen 「有多次弹射」的全部秘密：
 
-1. 在 card texel 上按 **4 texel 间隔**放半球探针（`HemisphereProbeResolution = 4` → 每探针 4×4 方向）；
-2. 追射线（软件/硬件同栈），**射线命中的颜色来自 FinalLightingAtlas 的 mip**（即上一轮的直接光 + 上一轮间接光）→ 天然多 bounce，无需显式迭代计数；
-3. 探针辐亮度 → 空间滤波 → 转 **SH（辐照度）**；
-4. 以 **最多 4 帧** 的时域累积写回 `IndirectLightingAtlas`（`r.LumenScene.Radiosity.UpdateFactor` 控节奏，`r.LumenScene.Radiosity.Temporal.MaxFramesAccumulated = 4`）；
-5. `FinalLighting = Direct + Indirect`，再下采样出 mip 链。
+1. 在 card texel 上按 **4 texel 间距**放半球探针（`HemisphereProbeResolution = 4` → 每探针 4×4=16 方向，hemi-octahedral 布局）；
+2. 追射线（软件/硬件同栈），**射线命中的颜色来自 FinalLightingAtlas**（即上一轮的直接光 + 上一轮间接光，**单 mip bilinear gather**——粗级由页表 ResLevel 承担）→ 天然多 bounce，无需显式迭代计数；
+3. 探针辐亮度 → 可选空间滤波 → 转 **2-band SH（辐照度）**（RGB 三张 FloatRGBA 图）→ 4 邻近探针 SH 双线性插值写回逐 texel `IndirectLightingAtlas`；
+4. 以 **最多 4 帧** 的时域累积（`r.LumenScene.Radiosity.UpdateFactor` 控节奏，`r.LumenScene.Radiosity.Temporal.MaxFramesAccumulated = 4`）；
+5. `FinalLighting = (Direct + Indirect) × albedo/π + emissive`（emissive 只在合成时显式相加——直接光/radiosity 均不单独读 emissive 图，多 bounce 里的 emissive 随上一轮 FinalLighting 进来）。
 
 代价：这是 GPU 上最贵的一块之一（探针数量 = card texel/16），所以更新频率被压到 1/64。
 
@@ -205,7 +206,7 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
    - **软件路径**（`LumenScreenProbeTracing.cpp`，分级落空、不是逐射线分支）：`ScreenProbeTraceScreenTexturesCS`（屏幕空间 HZB，只能取上一帧已着色场景色，必须靠时域补偿）→ `ScreenProbeCompactTracesCS`（把未命中探针**压缩到 buffer 尾部**，`SetupCompactedTracesIndirectArgsCS` 生成 indirect args，后续昂贵 SDF 只跑剩下的）→ `ScreenProbeTraceMeshSDFsCS`（近场 mesh SDF，可选）→ `ScreenProbeTraceVoxelsCS`（全局 SDF）→ 仍未命中落 radiance cache / 远场 / 天光；
    - **硬件路径**（`LumenScreenProbeHardwareRayTracing.cpp` + `S/LumenScreenProbeHardwareRayTracing.usf`）：单 Pass `LumenScreenProbeGatherHardwareRayTracingCS/RGS` 内跑完整栈——屏幕追踪 → TLAS 求交（inline 或 RGS）→ 未命中 radiance cache / 远景；**没有压缩分批**（硬件求交一次到底，靠 SER 收敛相干性）。
    探针方向是**八面体 8×8 = 64 条**（`TracingOctahedronResolution = 8`，质量档 4/8/16）；
-7. **探针滤波**（`LumenScreenProbeFiltering.cpp`）：`ScreenProbeCompositeTracesWithScatterCS`（散乱轨迹插回八面体）→ `ScreenProbeTemporallyAccumulateTraceRadianceCS`（**探针级时域累积**）→ `ScreenProbeFilterGatherTracesCS`（八面体空间 gather）→ `ScreenProbeConvertToIrradianceCS`（转 SH / Octahedral）→ `ScreenProbeFixupBordersCS` / `ScreenProbeGenerateMipLevelCS`；
+7. **探针滤波**（`LumenScreenProbeFiltering.cpp`）：`ScreenProbeCompositeTracesWithScatterCS`（散乱轨迹插回八面体）→ `ScreenProbeFilterGatherTracesCS`（**探针网格 ±1 十字 gather**、disocclusion 扩 8 邻域，权重 = 深度位置 + 命中角 10° 截止 + contact shadow 距离钳制）→ `ScreenProbeConvertToIrradianceCS`（**默认转 6×6 八面体辐照度**（`IrradianceFormat=1`）；SH3 仅 format=0 或 BentNormal+ApplyDuringIntegration 组合）→ `ScreenProbeFixupBordersCS` / `ScreenProbeGenerateMipLevelCS`；**探针级时域累积**（`ScreenProbeTemporallyAccumulateTraceRadianceCS`）存在但**默认关**（`TemporalFilterProbes=0`）——默认时域在像素级（第 11 步）+ 逐帧蓝噪声换射线方向（8 相位环）；
 8. **短程 AO / 屏幕弯曲法线**（`ScreenSpaceShortRangeAOCS`，`LumenScreenSpaceBentNormal.cpp` + `LumenShortRangeAOHardwareRayTracing.usf`）：全分辨率屏空间 AO，输出 `ScreenBentNormal`，用于**合成阶段**把近场遮挡叠到 GI；口径是「方向修正 + 乘法遮挡」，不是简单 `1-AO`；
 9. **插值与积分**（`ScreenProbeIntegrateCS`）：每像素取 4 个最近探针（双线性 + 深度/法线权重，`InterpolationDepthWeight = 1.0`，foliage 0.25），输出 irradiance；
 10. **像素级时域重投影**（`ScreenProbeTemporalReprojectionCS`）：按速度图重投影上一帧结果，`HistoryDistanceThreshold = 0.01`（foliage 0.03），破了就丢弃历史；末尾 `ScreenProbeIntegrateClearUnusedTileDataCS` 清未用 tile 数据。
@@ -320,7 +321,7 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 | UE | 本引擎 | 差距判定 |
 |----|--------|----------|
 | Mesh Cards + Surface Cache（albedo/normal/depth + 直接光 + 间接光，atlas 分页） | L1/L2 世界空间材质代理表（albedo 常量/顶点插值 + 反照率合图） | **只有材质，没有辐亮度**：命中后现场求直接光 + 环境项 = UE 的 Hit Lighting 路线，而 UE 默认是取缓存辐亮度 |
-| `FinalLightingAtlas` + 完整 mip 链，按锥半角选级 | 无 | L4 的 1/16 缓存应做成「辐亮度 mip 图」而不是「材质查询」 |
+| `FinalLightingAtlas` 单 mip + 虚拟页 ResLevel 选级（**勘误 2026-11-29：无纹理 mip 链**） | 无 | L4 的「辐亮度多级」需求在 UE 由页表 ResLevel 承担（同 card 多分辨率页共存）——本引擎 RHI 已有 mip 链/按 mip 视图，可走 atlas mip 自建（P-A 拍板 B，见 `Engine_Lumen_Plan.md` §9.7） |
 | Radiosity（半球探针 + 上轮 FinalLighting 作为颜色 → 多 bounce） | 尚无（当前只有单次可见性 + 环境项） | 二次弹射的唯一实现路径；本引擎天光常量档可直接当 radiosity 的输入光源 |
 | Radiance Cache（世界探针 clipmap + mark/预算/插值） | 无 | 屏幕外/远处辐亮度的缺失层，它的「预算化更新」比「每帧全量」现实 |
 | Screen Probe Gather（16 px 探针 + 64 射线 + 八面体滤波 + 时域） | 猜「换视角 uGi 明暗重排」源自屏幕反查 + 逐像素半球采样 | 探针化的核心收益是**方向域降噪**与**跨帧复用**，能根治本引擎「8 spp 噪声靠屏幕区域平均」的结构性问题 |
@@ -330,7 +331,7 @@ Lumen 要在「不知道相机、不知道着色点」的前提下存物体表�
 
 ### 14.2 可直接抄的工程点（按性价比排序）
 
-1. **辐亮度缓存带 mip**（对应 `FinalLightingAtlas` 的 mip 链）：粗糙面/远处按锥半角选 mip，一行采样就能同时解决「噪声」与「粗糙反射」。本引擎现有 1/16 缓存若只有 mip0，粗糙命中仍是单 texel，必然跳变。
+1. **辐亮度缓存多级**（对应 `FinalLightingAtlas` 的 ResLevel 选级；**勘误 2026-11-29：UE 无纹理 mip 链**，粗级 = 更低 ResLevel 的页）：粗糙面/远处按锥半角选级，一行采样就能同时解决「噪声」与「粗糙反射」。本引擎可走 atlas mip 链自建（P-A 拍板 B）。
 2. **命中采样三件套**：越界丢弃 + 锥形选级 + 投影角/法线权重。注意**深度拒绝只适用于「近似面」**（UE 用 card 压扁网格，必须靠深度比较挡住背面/前景）；本引擎命中是 TLAS 精确三角形 + 插值 UV/法线，材质侧**不需要**深度拒绝——它只在「低分辨率辐亮度缓存上采样」时才需要，用来防止跨物体/跨面插值漏光。
 3. **探针化 + 八面体**：把 `屏幕 16×16 像素 → 64 方向八面体图` 这一层做出来，滤波/时域/mip 全部退化成 2D 图操作，实现成本远低于「逐像素 reservoir」。
 4. **预算化更新 + 反馈闭环**：page 捕获 300/帧、直接光 1/32、radiosity 1/64、反馈驱动优先级。本引擎若一次全量重算，必然卡在「要么不更新、要么全帧尖峰」。

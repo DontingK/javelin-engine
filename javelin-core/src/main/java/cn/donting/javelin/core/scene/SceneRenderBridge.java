@@ -117,9 +117,8 @@ public final class SceneRenderBridge {
             rs.setAmbient(null, 0.0f);
         }
 
-        // GI 天光推送（P4-06 B7 修复，2026-11-28）：RTGI 档的 GI 计算天光源——与上面常量项
-        // 分字段（RTGI 档常量项清零、消费端整项替换；若共用字段 GI 天光即断供，环境项只剩
-        // binary 太阳弹射）。每帧推送、不做身份门控，口径同上。
+        // GI 天光推送：反射链仍在消费（RTReflectPass 的天光项），每帧推送、不做身份门控。
+        // 像素域 RTGI 已退役（2026-11-29），「GI 计算的天光源」一职随 UE 供给链恢复。
         if (ambientMode == AmbientMode.RTGI) {
             AmbientSetting giSky = environment.getGiSkySetting();
             rs.setGiSky(giSky.getColor(), giSky.getIntensity());
@@ -137,16 +136,19 @@ public final class SceneRenderBridge {
             rs.setRtShadowMode(rtShadow);
             LOGGER.info("光追阴影档推送: {}%（0 = 纯 CSM，100 = 全替换）", rtShadow);
         }
-        // 光追 GI 已并入环境光档位（OFF / CONSTANT / RTGI，P4-06 B7）：档位直接派生
-        // 强度——RTGI 档 = 100（环境项全由 1-bounce 光追供给），其余档 = 0（RTGIPass
-        // 早退，走常量）。互斥依赖这一处，所以不能让检查器再单独改百分比，否则会出现
-        // 「CONSTANT 档 + 光追 60%」的非法组合。
+        // 光追 GI 档（退役期，2026-11-29 随 Lumen 重构清场）：像素域 RTGI Pass 已删，
+        // RTGI 档 = 间接光全由 GI 供给——供给链（Mesh Cards → Surface Cache）落成前
+        // 无来源、画面间接光为黑。这里显性 warn 让用户看见（红线 15），不静默兜底成
+        // 常量环境项（那会让档位看起来「能用」）。setRtgiMode 保留调用（恒 0），
+        // UE 供给链落成后恢复档位驱动。
         int rtgi = (ambientMode == AmbientMode.RTGI) ? 100 : 0;
         if (rtgi != lastRtgi) {
             lastRtgi = rtgi;
-            rs.setRtgiMode(rtgi);
-            LOGGER.info("光追 GI 档推送: {}（{}）", rtgi,
-                    rtgi > 0 ? "环境光 = 光追" : "环境光 = 常量");
+            rs.setRtgiMode(0);
+            if (rtgi > 0) {
+                LOGGER.warn("光追 GI 已随 Lumen 重构退役（2026-11-29）：RTGI 档下间接光无供给（画面间接光为黑），"
+                        + "待 UE 形态供给链（Mesh Cards → Surface Cache）落成恢复；期间请用 CONSTANT 档");
+            }
         }
         int rtReflect = rtEnv == null ? 0 : rtEnv.getRtReflectionPercent();
         if (rtReflect != lastRtReflect) {

@@ -23,7 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 光追降噪共享执行器（P4-06 B8）：{@link RTGIPass} / {@link RTReflectPass} 共用的
+ * 光追降噪共享执行器（P4-06 B8）：{@link RTShadowPass} / {@link RTReflectPass} 共用的
  * 时域累积 + ATrous 链段（着色器 {@code core/rt/rtdenoise.compute}，push mode 分派）。
  *
  * <p>链形态（每视口）：raw → temporal（重投影累积，写新历史）→ atrous 步长 1（历史 →
@@ -49,10 +49,6 @@ public final class RTDenoiser {
     static final int MODE_ATROUS = 1;
     /** 1:1 纹素拷贝（RT 阴影链专用：temporal 输出直接拷回消费图，不走 ATrous） */
     static final int MODE_COPY = 2;
-    /** 低分辨率辐照度缓存累积（GI 专用：时序状态只存在低分格子上） */
-    static final int MODE_LOW_ACCUM = 3;
-    /** 低分缓存双线性上采样回半分辨率消费图 */
-    static final int MODE_LOW_UP = 4;
 
     /**
      * 排障旁路开关（2026-11-28）：{@code true} = 降噪链整段不进图，raw 直出（GI/反射图
@@ -174,58 +170,6 @@ public final class RTDenoiser {
     }
 
     /**
-     * 低分辨率辐照度缓存累积段（Lumen-lite screen-space radiance cache，2026-11-28）：半分辨率
-     * raw → 低分缓存（与上帧低分缓存累积）。
-     *
-     * <p>这是 GI 唯一维护时间状态的地方：一格覆盖 16×16 全分辨率像素，相邻像素共享同一格
-     * ⇒ 累积漂移在空间上同步，不会再拼成流动纹理（Vulkan_Pitfalls #63）。</p>
-     *
-     * @param raw        本帧半分辨率 GI 图（采样读）
-     * @param lowOut     本帧低分缓存（storage 写；ping-pong 的另一代）
-     * @param lowHistory 上帧低分缓存（采样读）
-     */
-    void addLowAccumPass(String passKey, RenderGraphBuilder graph, String graphName,
-                         Texture raw, Texture lowOut, Texture lowHistory,
-                         Texture worldPos, Texture normal, Matrix4f prevViewProj,
-                         boolean historyValid, float prevJitterX, float prevJitterY,
-                         float minFeedback) {
-        if (!ensurePipeline()) {
-            return;
-        }
-        graph.addComputePass(graphName, pass -> {
-            pass.setPipeline(pipeline);
-            pass.addTextureRead(raw);
-            pass.addTextureRead(lowHistory);
-            pass.addTextureRead(worldPos);
-            pass.addTextureRead(normal);
-            pass.addTextureStorageWrite(lowOut);
-            pass.setRenderCallback(cmd -> dispatchDenoise(cmd, passKey, MODE_LOW_ACCUM,
-                    lowOut, raw, lowHistory, worldPos, normal, prevViewProj, historyValid, 0,
-                    0.0f, prevJitterX, prevJitterY, minFeedback));
-        });
-    }
-
-    /**
-     * 低分缓存 → 半分辨率消费图（双线性上采样，{@link RenderingSystem#rtgiSampler()} LINEAR）。
-     * 插值让像素值由格值组合得到，像素之间不存在独立的时间状态。
-     */
-    void addLowUpsamplePass(String passKey, RenderGraphBuilder graph, String graphName,
-                            Texture lowIn, Texture out, Texture worldPos, Texture normal) {
-        if (!ensurePipeline()) {
-            return;
-        }
-        graph.addComputePass(graphName, pass -> {
-            pass.setPipeline(pipeline);
-            pass.addTextureRead(lowIn);
-            pass.addTextureRead(worldPos);
-            pass.addTextureRead(normal);
-            pass.addTextureStorageWrite(out);
-            pass.setRenderCallback(cmd -> dispatchDenoise(cmd, passKey, MODE_LOW_UP,
-                    out, lowIn, null, worldPos, normal, null, false, 1, 0.0f, 0.0f, 0.0f, 0.0f));
-        });
-    }
-
-    /**
      * atrous 段：输入 → 输出（5×5 十字保边核，step = 步长纹素）。
      * 两迭代由调用方各发一段（step 1 → scratch、step 2 → 最终图）。
      *
@@ -303,8 +247,7 @@ public final class RTDenoiser {
             push.putFloat(matrixPack[i]);
         }
         push.putFloat((float) mode)
-                .putFloat((mode == MODE_TEMPORAL || mode == MODE_LOW_ACCUM) && historyValid
-                        ? 1.0f : 0.0f)
+                .putFloat(mode == MODE_TEMPORAL && historyValid ? 1.0f : 0.0f)
                 .putFloat((float) Math.max(1, step))
                 .putFloat(posTolMax)
                 .putFloat(prevJitterX)

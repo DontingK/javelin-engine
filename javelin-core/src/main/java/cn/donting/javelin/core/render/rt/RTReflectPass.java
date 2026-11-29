@@ -45,8 +45,8 @@ import java.util.List;
  * <p><b>push 96B</b>：params/camPos/sunRad/ambientRad/lightDir/counts（L2a 删 viewProj，
  * 屏幕反查已退役）。</p>
  *
- * <p><b>时序</b>：与 {@link RTShadowPass} / {@link RTGIPass} 同锚点 after="GBuffer"，三者
- * 互不依赖（都只读 G-Buffer、各写自己的图）；LightingPass 与两个 Forward Pass 通过
+ * <p><b>时序</b>：与 {@link RTShadowPass} 同锚点 after="GBuffer"，两者互不依赖
+ * （都只读 G-Buffer、各写自己的图）；LightingPass 与两个 Forward Pass 通过
  * {@code addTextureRead} 建跨 Pass 依赖。</p>
  */
 public final class RTReflectPass implements RenderPass {
@@ -71,7 +71,7 @@ public final class RTReflectPass implements RenderPass {
     private final Device device;
     private final RenderingSystem renderingSystem;
     private final AssetManager assetManager;
-    /** 时域累积 + ATrous 共享降噪链（P4-06 B8；与 RTGIPass 共用同一实例） */
+    /** 时域累积 + ATrous 共享降噪链（P4-06 B8；与 RTShadowPass 共用同一实例） */
     private final RTDenoiser denoiser;
 
     private DescriptorSetLayoutDesc setDesc;
@@ -152,7 +152,7 @@ public final class RTReflectPass implements RenderPass {
         Vector3f sun = renderingSystem.sunDirectionOrNull();
         Vector3f sunRadiance = renderingSystem.sunRadiance();
         // 反射天光回退走 GI 天光独立来源（原 ambientRadiance 已删——RTGI 档常量项被桥清零，
-        // 共用即断供；与 RTGIPass 同口径，2026-11-28）
+        // 共用即断供，2026-11-28）
         Vector3f ambient = renderingSystem.giSkyRadiance();
         Vector3f toSun = sun == null ? new Vector3f(0.0f, 1.0f, 0.0f)
                 : new Vector3f(sun).negate().normalize();

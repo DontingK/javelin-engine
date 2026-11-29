@@ -1,6 +1,7 @@
 # Lumen-lite（世界空间材质缓存 RTGI）推进计划
 
-> 版本：v0.12（2026-11-29，**拍板改走 UE 形态主路径（用户指令「直接按 UE 方案重构」）**——v0.5~v0.11 六轮修噪证明像素域收集到底（1/16 是「能接受的最慢」，再慢即拖影、而 1/16 的样本量压不住方差），lite 探针（§8）也不再是主线，**直接上 UE 的四段供给链 + 探针收集器**：Mesh Cards → Surface Cache（页表 + 物理 atlas）→ 直接光 1/32 / Radiosity 1/64 → FinalLighting + mip 链 → Screen Probe Gather → Radiance Cache。**能力核算已完成（不是猜）**：atlas 子区域渲染（`PassDef.addColorOutput` + `clearRegion` LOAD 保矩形外 + `setViewport/setScissor`）、多颜色附件、`mipLevels` 链、`TextureViewDesc(baseMipLevel)` 按 mip 建视图、`SamplerMipmapMode` 锥选级、`TextureReadbackRing` 反馈回读**全部已有**，RHI 缺口只剩 `dispatchIndirect`（硬件路径不需要压缩分批，可跳）与 **CPU BVH（card 构建必需，见 §9.3）**。批次 U0~U6（§9.4），U1 起与现有 RTGI 两条链并存（`--gi=pixel|surface` 开关），验收后再切默认，**不拆现有管线**。L1~L3 代理表降级为 UE 同款 **Hit Lighting 档**（硬件光追精确档），不废弃。不搬 UE 源码，只按算法重写（§17.4 纪律））
+> 版本：v0.13（2026-11-29，**像素域 RTGI 清场退役 + UE 源码审校勘误 + 开工前置拍板**——用户拍板「历史代码该删的删，不要历史代码干扰 UE 方案重构」：`RTGIPass`/`rtgi.compute`/低分辐照度缓存（`rtgiLowFor` + 降噪链 LOW_ACCUM/LOW_UP 两模式）/`--giTemporal`/`--giLowCache`/`--giFeedback`/`--rtGiOff` 开关族**全部删除**，**不再做 `--gi=pixel|surface` 双链并存**（v0.12 的退路策略作废，UE 供给链直接接管）；**消费契约面保留**（set1 binding13 `rtgiFor` 槽 + `rtgiParams` UBO 槽 x 恒 0 + `giSkyRadiance`（反射链在消费）），零着色器重导（`rtdenoise.compute` 删两模式后已过 glslc）；RTGI 档清场期行为 = 间接光黑 + SceneRenderBridge 退役 warn（红线 15 显性化，不静默兜底成常量）。**同日 UE 源码审校**（4 路取证对 UE 5.8.4，§9.7）：FinalLighting 无 mip 链（单 mip + 虚拟页 ResLevel 选级）、捕获 3 MRT + 硬件深度非 5 张、探针时域默认关、ShortRangeAO/bent normal 整层此前漏列——§9 相应勘误并按 P-A~P-D 拍板修订（P-A=B atlas mip 链自建、P-B=A 像素级时域、P-C=A 八面体辐照度、P-D=A ShortRangeAO 进 U5）。**§9.8 开工前置拍板（同日）**：P-E=A `.cards` 伴生自动构建 + `tools.cardsRebuild` 兜底、P-F=A 砍捕获分辨率 LOD（一次捕获 + mip 承担粗级、页永不换代）、P-G=A 反馈流送整链推迟（U0 瘦身为 BVH + mip downsample 两件）；U2 材质捕获特例（Unlit 无 GBuffer pass）/U3 天光 miss 走常量/U3 离屏阴影预算/dbg 直显族四条注记入对应批次行）
+> 版本：v0.12（2026-11-29，**拍板改走 UE 形态主路径（用户指令「直接按 UE 方案重构」）**——v0.5~v0.11 六轮修噪证明像素域收集到底（1/16 是「能接受的最慢」，再慢即拖影、而 1/16 的样本量压不住方差），lite 探针（§8）也不再是主线，**直接上 UE 的四段供给链 + 探针收集器**：Mesh Cards → Surface Cache（页表 + 物理 atlas）→ 直接光 1/32 / Radiosity 1/64 → FinalLighting + mip 链 → Screen Probe Gather → Radiance Cache。**能力核算已完成（不是猜）**：atlas 子区域渲染（`PassDef.addColorOutput` + `clearRegion` LOAD 保矩形外 + `setViewport/setScissor`）、多颜色附件、`mipLevels` 链、`TextureViewDesc(baseMipLevel)` 按 mip 建视图、`SamplerMipmapMode` 锥选级、`TextureReadbackRing` 反馈回读**全部已有**，RHI 缺口只剩 `dispatchIndirect`（硬件路径不需要压缩分批，可跳）与 **CPU BVH（card 构建必需，见 §9.3）**。批次 U0~U6（§9.4），~~U1 起与现有 RTGI 两条链并存（`--gi=pixel|surface` 开关）~~（**v0.13 作废**：像素域链已删），验收后再切默认，**不拆现有管线**。L1~L3 代理表降级为 UE 同款 **Hit Lighting 档**（硬件光追精确档），不废弃。不搬 UE 源码，只按算法重写（§17.4 纪律））
 
 > 版本：v0.11（2026-11-29，**流程重定向：像素域收集 → 探针收集器（对标 UE Lumen 流程与算法）**——用户判断「主要应该还是流程和算法问题」，据此逐条对标 UE 逐帧顺序（参考档 §12）与 Screen Probe Gather 十步（§8）：现状 `rtgi.compute` 把「场景更新（视角无关）」与「收集（视角相关）」压进同一个逐像素 compute，**噪声 / 块噪 / 拖影三症同源**——方差落在像素域，只能靠像素域平均（块噪）与长时域平均（拖影）去压，压噪必拖影，参数永远两头堵。目标流程五段 = 场景更新（预算化）→ 探针收集（16px/探针、16→64 向）→ 探针级方向域滤波（八面体 gather + 探针时域）→ 4 探针逐像素积分 + 像素重投影 → 合成（`uGi` 消费点不变）。数值账：1080p 16px 探针 × 16 向 ≈ 13 万射线/帧，vs 现状 8 spp × 200 万像素 ≈ 1600 万——**射线量降两个数量级，这是探针流程同时更便宜、更干净的原因**。批次 R1~R5（骨架 → 方向密度 → 采样算法（BRDF 重要性采样 + 发光体 NEE）→ 世界空间辐亮度缓存（二 bounce）→ 预算/失效），详见 §8。退役 per-pixel 8 spp 主路径、1/8 屏空间缓存（视角相关的根）、3 迭代 ATrous 主链（降为调试精修）；**保留代理表 L1~L3 全部成果**（真值源、顶点直读、emissive 项、重投影口径）。**v0.10 三修仍待用户复验，复验通过后按 R1 开工**）
 > 版本：v0.10（2026-11-29，**L3 三验修噪收官（A/B 断案 + 时域恒地板）**——用户四组 A/B 实测：默认=仅渗色区噪点；`--rtDenoiseBypass` raw 雪花且**移动/旋转零拖影、照明全对**（噪声源与拖影源就此断案：噪声 = emissive 稀疏命中 raw 雪花、拖影 = 时域历史，采样端无罪）；`--giLowCache=false` 更糟；`--rtNoTemporal` 噪点「好了不少」又拖影——**查实开关缺口**：`--rtNoTemporal` 只关 per-pixel 路径，低分累积照跑（`RTGIPass` 低分挂载未查 `temporalEnabled()`）。工况背景 = **用户关方向光（纯 GI 照明）**，GI 噪声从「局部亮度成分」变「全画面亮度」，时域短板全幅放大——前两轮修在直接光打底工况验收的盲区。三修（全 Java 零重导）= ①**时域混合恒地板** `GI_FEEDBACK_FLOOR = 1/16`（`--giFeedback=N` 可调）取代动静分档（移动 1/32、静止 1/33）——慢混合即纯 GI 工况肉眼拖影、emissive 收敛上百帧（NoTemporal 空间面已实测有效，方差压制交格聚合 + 3 迭代 ATrous）；②低分路径挂载补查 `temporalEnabled()`（开关缺口）；③无其他改动（1/8 降档 + 3 迭代 ATrous 维持）。**待用户复验**；残余细噪的下一档 = 变差引导 α（REND-23-I 提前，方差大的格子快速换新）或发光体重要性采样）
@@ -222,33 +223,35 @@ UE 的流程不同：射线打在**探针**上（16×16 像素共享一套探针
 **保留**：L1~L3 代理表（降级为 hit lighting 档，见 9.6）、重投影矩阵口径、VVL/dbg 体系、`uGi` 消费点。
 **不抄**：Mesh SDF / Global SDF / Far Field（无 RT 硬件兼容层，我们不需要）、ReSTIR Gather（复杂度不划算）、Mesh Cards 的 6 轴**投影近似**（要的是 6 轴**射线构建**，见 9.3）。
 
-### 9.1 目标形态（两段，各自独立可验收）
+### 9.1 目标形态（两段，各自独立可验收；**2026-11-29 UE 源码审校后勘误版**）
 
 ```
 [供给链 · 与视角无关 · 预算化]
-Mesh Cards（离线构建）
-  → 虚拟页表 + 物理 atlas 分配
-  → Card Capture（每帧 300 页：albedo/normal/depth/emissive/coverage）
-  → 直接光（card tile 灯列表，1/32 页/帧）
-  → Radiosity（4 texel 半球探针，读**上一轮** FinalLighting mip，1/64 页/帧）
-  → FinalLighting = 直接 + 间接，出 mip 链（锥半角选级）
+Mesh Cards（离线构建：每轴体素化 + surfel 聚类，每 XY 单元 32 条抖动射线）
+  → 虚拟页表 + 物理 atlas 分配（页内 sub-page bin 子分配）
+  → Card Capture（每帧 300 页：3 MRT + 硬件深度——albedo（alpha=不透明度）/normal（card 局部 RG）/emissive/depth，无独立 coverage 图）
+  → 直接光（card tile 8×8 灯列表两级组织，texel 预算 = 总量/32 + 16 桶距离优先级；
+     阴影 = 光衰减 mask + 离屏 RT 追线 → ShadowMaskTiles 位图 + tile-灯一致位图降采样）
+  → Radiosity（探针间距 4 texel、半球 4×4=16 线，读**上一轮** FinalLighting，texel 预算 = 总量/64）
+  → FinalLighting = (直接 + 间接)×albedo/π + emissive，单 mip 持久图 + ResLevel 选级（见 P-A）
 
 [收集器 · 与视角相关]
-Screen Probe（16 px/探针，64 向八面体）
-  → 硬件 RT 求交 → 命中采样 FinalLightingAtlas（越界丢弃 / 锥选级 / 投影角权重 / 深度拒绝）
-  → 探针时域累积（距离阈值失效即重置）
-  → 八面体 3×3 gather → 转 SH
-  → 4 探针双线性 + 深度权重 → 像素级重投影 → `uGi`
+Screen Probe（16 px/探针，64 向八面体，逐帧蓝噪声换方向（8 相位环））
+  → 硬件 RT 求交 → 命中采样 FinalLightingAtlas（越界丢弃 / 锥宽选级 / 投影角权重（轴投影平方）/ 深度拒绝）
+  → miss 三级回退：前帧场景色重投影 → Radiance Cache → 天光 + SkylightLeaking
+  → 探针网格 ±1 十字 gather（disocclusion 扩 8 邻域）→ 转辐照度（八面体 6×6，见 P-C）
+  → ShortRangeAO/bent normal（全分辨率屏幕空间，见 P-D）
+  → 4 探针双线性 + 深度权重（默认叠随机单探针插值）→ 像素级时域重投影 → `uGi`
 ```
 
 关键分工：**噪声的方差在「card texel 的刷新频率」上，不在「射线数」上**。这是与现状最根本的差别——现状每像素付一次方差，UE 每 card texel 每 32 帧付一次，然后被 16 px 探针 + 方向域 gather 摊平。
 
-### 9.2 能力核算（已逐项查代码，不是猜）
+### 9.2 能力核算（已逐项查代码，不是猜；**捕获图张数按审校勘误 5→4 层**）
 
 | 需求 | 现状 | 结论 |
 |------|------|------|
 | atlas 子区域渲染（card capture 画进页） | `PassDef.addColorOutput` + `clearRegion`（CLEAR 只清矩形、LOAD 保其余）+ `CommandBuffer.setViewport/setScissor` | **零 RHI 改动**（`VulkanCommandBuffer:216` 注释即此口径） |
-| 多颜色附件（5 张捕获图） | `beginRenderPass(List<colorAttachments>)`；GBuffer 已跑 3 张 MRT | 零改动 |
+| 多颜色附件（3 MRT + 硬件深度 → 4 层 atlas） | `beginRenderPass(List<colorAttachments>)`；GBuffer 已跑 3 张 MRT | 零改动 |
 | mip 链存储 | `TextureDesc.mipLevels` | 有 |
 | 按 mip 建视图（写 mip1..n） | `TextureViewDesc.baseMipLevel/levelCount` | 有底座，U0 需接 downsample pass |
 | 锥选级采样 | `SamplerDesc.mipmapMode` = `SamplerMipmapMode` + shader `textureLod` | 有 |
@@ -261,33 +264,35 @@ Screen Probe（16 px/探针，64 向八面体）
 
 ### 9.3 Mesh Cards 构建（离线 CPU，自建 BVH）
 
-UE 的做法是 6 轴投影 + 每体素 32 条抖动射线（Embree）+ 聚类。我们没有 Embree，但**不能退化成 AABB 投影**——原因很具体：Cornell 盒的内壁是几何内侧，从外侧做 AABB 投影拿不到内表面，card 里就没有内壁，盒内 GI 又会变灰（正是你实测的那个病）。所以必须用射线。
+UE 的实际做法（审校勘误，此前误写为「6 轴投影近似」）：**每轴体素化 + surfel 聚类**——每 XY 单元 32 条 van der Corput 抖动射线沿轴逐层推进（体素目标 10 世界单位、上限 64³），簇按 WeightedCoverage 裁到每 mesh 12 card；只有植被类双面网格才退化盒投影。我们没有 Embree，但**不能退化成 AABB 投影**——原因很具体：Cornell 盒的内壁是几何内侧，从外侧做 AABB 投影拿不到内表面，card 里就没有内壁，盒内 GI 又会变灰（正是你实测的那个病）。所以必须用射线。
 
-- 构建：每 mesh 建一次 CPU BVH（三角形，JOML 求交）→ 6 个轴对齐方向各建一张 card 网格（texel 密度 0.2/世界单位，上限 512²，最小 8²）→ 每 texel 中心沿轴法线打 1 条射线（±抖动 4 条取覆盖平均）→ 命中记覆盖/深度/法线，未命中记空洞；覆盖率低于阈值的 card 丢弃。
+- 构建：每 mesh 建一次 CPU BVH（三角形，JOML 求交）→ 6 个轴对齐方向各建一张 card 网格 → 每 texel 中心沿轴法线打射线（起步 1 主 + 4 抖动取覆盖平均；UE 是 32 条，起步精度低一档、注明差距，验收后视覆盖率追加）→ 命中记覆盖/深度/法线，未命中记空洞；覆盖率低于阈值的 card 丢弃。
+- card 分辨率是**运行期 LOD**（审校勘误，此前误写为固定密度）：UE 按距离 1/√D 衰减（`CardTexelDensityScale=100` texels/unit × 衰减，上限 cap `CardMaxTexelDensity=0.2`）、单 card 上限 512 texel——我们起步可用固定密度（demo 场景尺度小），但 U1 页分配器必须预留「同 card 多分辨率页共存」的口径。
 - 落地：结果随 mesh 资产导出（**新资产类型 `.cards`，走导入器 → Library 产物**，红线 17：运行期只读产物，不读源）。
 - 预算：卡片数按 mesh 复杂度定上限（UE 默认 12/mesh，我们起步同档），大网格按子网格切。
 - 已知边界：薄板/植被/镂空覆盖率低 → 该 mesh 的命中回退 hit lighting（9.6）。
 
-### 9.4 阶段与验收
+### 9.4 阶段与验收（**清场版**：像素域链已删，无双链并存）
 
 | 阶段 | 内容 | 验收判据 |
 |------|------|----------|
-| **U0 底座** | CPU BVH + 射线测试件；mip downsample pass 骨架（per-mip 视图写入）；`TextureReadbackRing` 反馈接线 | 单测：BVH 与暴力求交结果一致；mip 各级内容正确；回读不卡帧 |
-| **U1 卡片** | `.cards` 资产 + 导入链；虚拟页表 + 物理 atlas 分配器（CPU 分配、距离 bucket 淘汰） | 直显：Cornell 盒**六面 + 内壁**都有 card；无空洞、无错位 |
-| **U2 捕获** | Card Capture（正交投影 5 张 → 重采样/边距膨胀 → 物理页）；300 页/帧 + 12.5% 刷新配额 + 反馈优先级 | 直显 atlas：albedo/normal/depth/emissive 与场景一致；页无空洞；改材质后 12.5% 配额能刷到 |
-| **U3 供给光照** | 直接光（tile 8 灯 + 阴影 + wave 全同短路）；Radiosity（4 texel 探针 + 读上轮 FinalLighting mip）；FinalLighting + mip 链 | **直显 FinalLightingAtlas：红/蓝墙 bleeding 已存在缓存里**（此时还没接收集器——这条验收最关键，证明供给链自洽） |
-| **U4 命中改采样** | 命中 → 采样 FinalLightingAtlas（四件套：越界/锥选级/投影角/深度拒绝）；GI 与反射同源；代理表退为 hit lighting 档 | 现有 Cornell 场景 GI **无雪花**（不靠时域）；反射正确；RenderDoc 可查 mip 级别 |
-| **U5 收集器** | Screen Probe Gather（16px 降采样/抖动 → 64 向追踪 → 探针时域 → 八面体 gather → SH → 4 探针积分 → 像素重投影） | 纯 GI 无方向光：关时域可看；开时域旋转零拖影 |
-| **U6 余量** | Radiance Cache（clipmap、100 探针/帧预算、八面体 32×32）→ 屏外/远处/粗糙反射；半透明体积后置 | 大场景屏外 GI 稳定；二 bounce 可见；粗糙反射不噪 |
+| **U0 底座（P-G 瘦身版）** | CPU BVH + 射线测试件；mip downsample pass 骨架（per-mip 视图写入）——**反馈回读接线推迟**（见 §9.8 P-G） | 单测：BVH 与暴力求交结果一致；mip 各级内容正确 |
+| **U1 卡片** | `.cards` 资产 + 导入链（伴生自动构建 + 命令兜底，P-E）；虚拟页表 + 物理 atlas 分配器（CPU 分配、页内 sub-page bin 子分配、距离 bucket 淘汰；**同 card 多分辨率页不做**，P-F） | 直显（dbg 族，见 §9.8）：Cornell 盒**六面 + 内壁**都有 card；无空洞、无错位 |
+| **U2 捕获** | Card Capture（正交投影 3 MRT + 深度 → 捕获 atlas → copy 进物理页）；300 页/帧 + 12.5% 材质刷新配额；**Unlit 材质捕获特例**（§9.8-U2）；全分辨率一次捕获、无距离 LOD（P-F） | 直显 atlas：albedo/normal/depth/emissive 与场景一致；页无空洞；改材质后 12.5% 配额能刷到 |
+| **U3 供给光照** | 直接光（tile 8 灯两级列表 + 光衰减 mask + RT 追线 ShadowMaskTiles + tile-灯一致位图降采样 + wave 全同短路；texel 预算/32 + 16 桶优先级）；Radiosity（探针间距 4 texel、半球 16 线 + 2-band SH + 读上轮 FinalLighting；texel 预算/64；**miss 回退首版走 `giSkySetting` 常量**，§9.8-U3）；FinalLighting 合成（(D+I)×albedo/π+emissive）+ P-A 选级 | **直显 FinalLightingAtlas：红/蓝墙 bleeding 已存在缓存里**（此时还没接收集器——这条验收最关键，证明供给链自洽） |
+| **U4 命中改采样** | 命中 → 采样 FinalLightingAtlas（四件套：越界/锥宽选级/投影角/深度拒绝）；GI 与反射同源；代理表退为 hit lighting 档 | Cornell 场景 GI **无雪花**（不靠时域）；反射正确；RenderDoc 可查采样级别 |
+| **U5 收集器** | Screen Probe Gather（16px 降采样/抖动 → 64 向追踪 + 逐帧蓝噪声换向 → 探针网格十字 gather → 辐照度（P-C）→ ShortRangeAO/bent normal（P-D）→ 4 探针积分 + 随机单探针 → **像素级时域**（P-B，共用 RT 降噪器 prevViewProj/jitter 基建）+ FastUpdateMode） | 纯 GI 无方向光：关时域可看；开时域旋转零拖影 |
+| **U6 余量** | Radiance Cache（4 层 clipmap 48³、100 探针/帧预算、八面体 32×32）→ FinalGather 超距/未命中回退；半透明体积后置；**反馈流送评估在此之后**（P-G） | 大场景屏外 GI 稳定；二 bounce 可见 |
 
-**并行策略**：U1 起新链与现有 RTGI **两条并存**（`--gi=pixel|surface`），U4 验收后才把 surface 设默认。任何一阶段失败都能退回 pixel 链，不影响你现在的可用状态。
+**清场策略（v0.13，取代旧「双链并存」）**：像素域 RTGI 已删（`RTGIPass`/`rtgi.compute`/低分缓存/降噪链两低分模式），消费契约面（binding13 槽 + `rtgiParams` UBO + `giSkyRadiance`）保留——U4 落地即由新供给链回填同一契约，**不再存在 pixel 链可退**；U0~U3 期间场景间接光 = RTGI 档黑（桥 warn 提示）或退 CONSTANT 档。
 
 ### 9.5 现实成本与风险（不修饰）
 
 - 体量：U1+U2（几何 + 资产链）≈ 最重，U3 是一组光照 pass，U5 是收集体。按单人节奏是**月级**，不是几天；这也是 v0.2 当初选择「最小切片」的原因。既然拍板全上，就按阶段推进，每阶段独立验收，不追求一次成型。
-- 显存：5 张 4096² RGBA8 + mip ≈ 120 MB 量级；起步用 **2048²**，按场景规模再升。
+- 显存：4 层 2048² 起步（albedo RGBA8 / normal RG8 / emissive R11G11B10F / depth G16 + 光照图 R11G11B10F ×3（Direct/Indirect/Final））；UE 4096² 档 ≈ 百 MB 量级，我们按场景规模升。
 - card 覆盖不全（薄板/植被/镂空）→ hit lighting 回退，属设计内状态，不弹错（红线 15 的正常域缺失态）。
-- Radiosity 是全链最贵的一块（探针数 = card texel/16），1/64 刷新是必需而非可调。
+- Radiosity 是全链最贵的一块（探针数 = card texel/16），texel 预算/64 是必需而非可调。
+- **清场期空窗**：U0~U3 期间无 GI 供给（RTGI 档黑、需手动退 CONSTANT）——这是清场决策的已知代价，用户已拍板接受。
 
 ### 9.6 与 L1~L3 的关系（不废弃）
 
@@ -297,3 +302,46 @@ UE 本身就有 **Hit Lighting 档**（硬件光追命中后现场取材质、�
 2. **质量档**：反射可选用它（边缘更精确），默认仍走 surface cache（便宜）。
 
 所以 L1~L3 的代码不删，只改「谁是默认」。这也是这轮重构里最省的部分。
+
+### 9.7 UE 源码审校勘误存档（2026-11-29，4 路取证对 UE 5.8.4 本地源码）
+
+> 依据 `Ue_Lumen_Reference.md` 勘误后的口径；本节只记**改了方案哪些条目**，源码 file:line 证据归参考档。
+
+| 原方案条目 | UE 实际 | 方案落点 |
+|---|---|---|
+| FinalLighting「mip 链 + 锥半角选级」 | 单 mip 持久图；选级 = 虚拟页 ResLevel（3~11），feedback 按锥宽（SampleRadius）算 DesiredResLevel 查页表 | **P-A 拍板 B**：不抄 ResLevel 页表共存——捕获分辨率 LOD 照 UE，采样选级用我们 RHI 已有 mip 链（128² 页对齐，mip 各级页边界完整）；U0 downsample pass 保留 |
+| 「5 张捕获图」 | 3 MRT（albedo RGBA8（alpha=不透明度）/normal RG8 card 局部/emissive R11G11B10F）+ 硬件 DepthStencil→G16；无 coverage 图 | §9.1/§9.2/§9.4 U2 已勘误 |
+| 「探针时域累积」为主链步骤 | 探针级时域默认关（TemporalFilterProbes=0）；默认 = 像素级时域（深度/法线/材质判据 + FastUpdateMode）+ 逐帧蓝噪声换向（8 相位环） | **P-B 拍板 A**：跟 UE 默认；§9.1/§9.4 U5 已勘误 |
+| 「转 SH」 | 默认 IrradianceFormat=1 = 6×6 八面体辐照度探针；SH3 仅特定组合（BentNormal+ApplyDuringIntegration） | **P-C 拍板 A**：八面体辐照度（SH 留给 Radiosity 的 2-band） |
+| ShortRangeAO/bent normal（整层缺失） | 默认开：horizon-based 全分辨率屏幕空间（含 HZB、2 slice×3 step）；bent normal 混进积分 lighting normal + multi-bounce AO 恒应用 | **P-D 拍板 A**：进 U5 范围（纯 GI 工况观感关键——六轮修噪的「接触暗部发飘」同族） |
+| 「八面体 3×3 gather」 | 探针网格 ±1 十字 gather（3 pass、disocclusion 扩 8 邻域）；权重 = 深度位置 + 命中角（10° 截止）+ 无效剔除 + contact shadow 距离钳制；GatherNumMips=1 是积分用 mip | §9.1 已勘误 |
+| 「1/32、1/64 页/帧」 | 单位是 **texel**（SurfaceCacheTexels/Factor）+ 16 桶 log₂ 距离优先级直方图 + update speed 缩放，非固定页数轮转 | §9.1/§9.4 U3 已勘误 |
+| 「texel 密度 0.2/世界单位」 | 0.2 = 密度上限 cap；常规 = 100 texels/unit × 距离 1/√D 衰减（运行期 LOD） | §9.3 已勘误（起步固定密度、预留 LOD 口径） |
+| 「UE 6 轴投影近似」 | 每轴体素化 + surfel 聚类（32 条抖动射线/XY 单元）；植被双面才退化盒投影 | §9.3 已勘误 |
+| Card 阴影「CSM 采样」 | 光衰减 mask（light function/IES/云影）→ 离屏 SDF/HWRT 追线 → ShadowMaskTiles（8bit/texel）+ tile-灯一致位图（上轮全同则 2×2 quad 追 1 线）；wave 原语 WaveActiveAllTrue | §9.4 U3 已勘误（我们走 HWRT 追线） |
+| miss 回退 | 三级：前帧场景色重投影（深度/边缘校验）→ Radiance Cache → 天光 + SkylightLeaking 按命中距离渐显 | §9.1/§9.4 U5/U6 已勘误 |
+| Radiance Cache「补粗糙反射」 | 粗糙反射读 RC 默认关（仅 roughness 0.2~0.35 区间、可选）；FinalGather 超距读 RC 是默认 | §9.4 U6 定位改为 FinalGather 回退 |
+| 灯列表一句话 | 两级：per-tile 按亮度×衰减选 top-N → 重排 per-card-tile 数组（24bit offset + 8bit num） | §9.4 U3 已勘误 |
+| 捕获「重采样 + 边距膨胀」 | 两步（先捕获 atlas = 物理 atlas/√64，再 copy 进页）；dilation 仅 1 texel 且默认关（DilationMode=0） | §9.4 U2 已勘误 |
+| 页分配一句话 | 页表非 AVT：CPU 稀疏数组 + GPU ByteAddressBuffer + 页内 sub-page bin（8×8~128×64 档位） | §9.4 U1 已勘误 |
+| （未列） | `MeshCardsMergeComponents` 默认开——按 RayTracingGroupId 合并组件控页数 | 大场景阶段再看，暂不抄 |
+| （未列） | 100 探针/帧会被 update speed 缩放且按 trace cost 计权（1/4/16）；探针保留 8 帧 | U6 实装时对齐 |
+| 采样「锥半角选 mip」 | UE 是页表 ResLevel 查表非 textureLod——P-A 选 B 后我们走自身 mip 链，此差异为**已知刻意偏离** | 本行即存档 |
+
+### 9.8 开工前置与待拍板（2026-11-29 补，当批已拍）
+
+> 方案自查补遗：开工前置拍板点（P-E~P-G，U0 前）+ 批次展开时定的注记（U2/U3/dbg）——后者只记口径，设计随对应批次展开。
+
+| 号 | 问题 | 拍板 | 理由 |
+|----|------|------|------|
+| **P-E** | `.cards` 构建触发 | **A. 伴生自动 + 命令兜底**：`.smesh` 导入时自动伴生构建（CPU BVH → card 网格 → 随 Library 产物落 `.cards`），`tools.cardsRebuild` 命令兜底（先例 = `tools.voxelAoRebuild`）；构建失败不阻断导入（card 缺失命中走 hit lighting，§9.6 正常域） | 与 UE「cook 期随 mesh 建」同语义；红线 17 合规（构建读 Library 产物、运行期只读产物）；纯手动方案（B）漏建即静默回退，不显性 |
+| **P-F** | 捕获分辨率 LOD | **A. 砍掉**：card 按 mesh 最大轴 extents 定一次分辨率（上限 512），运行期**永不换代**；粗级全靠 P-A=B 的 atlas mip 链采样。UE 的距离 1/√D 衰减 + 多分辨率页共存整层不做 | P-A 选 B 送的简化——页表只剩「card → 页」一层映射，无换代失效；2048² atlas 全驻留无压力。大场景（页 >32×32）回头再评估，届时是优化不是架构 |
+| **P-G** | 反馈流送链 | **A. 整链推迟**：`TextureReadbackRing` 接线移出 U0；U1~U5 全走「全驻留 + 距离 bucket 淘汰」，页满才评估反馈（U6 之后） | 审校实锤 UE 反馈驱动页分配只给反射/可视化用，GI 探针默认全驻留档（`AlwaysResidentPagesWithoutFeedback`）；U0 从三件瘦成「BVH 单测 + mip downsample 骨架」两件，开工面最小 |
+
+批次展开时定（已记入 §9.4 对应行，此处留口径）：
+
+- **U2 材质捕获契约**：捕获读 `Pass GBuffer` 输出（albedo/normal/emissive 各自从材质取）；**Unlit 材质（`Emissive.shader`）无 GBuffer pass——特例走专设捕获求值：albedo=黑、normal=几何面、emissive=直出**；非 Unlit 且无 GBuffer pass 的材质 = 捕获告警一次 + 灰色捕获（正常域缺失态不弹窗，日志显性——红线 15）。
+- **U3 天光 miss 回退**：首版 miss 落 `giSkySetting` 常量（无方向性；UE 用 SkyLight SH 我们先不做）——SH9 归 REND-23-A 独立批不并入。
+- **U3 离屏阴影预算**：card texel 阴影 = 对 tile 灯逐 texel 打阴影射线（HWRT），压成本靠 UE 同款 tile-灯一致位图降采样（上轮全同可见 → 本轮 2×2 quad 追 1 线）；成本账 U3 展开时实测填。
+- **dbg 直显族**：card 直显（U1）/捕获 atlas 直显（U2）/FinalLighting 直显（U3）归 `Engine_DebugTools_Plan` 扩位（F4 G-Buffer 可视化同族），随批落——各批验收判据里的「直显」由此承载。
+- **U5×TAA 共用**：像素级时域共用 RT 降噪器现成的 `rtPrevViewProjFor`/jitter 基建，实现时按同口径接，不构成设计分叉（无需拍板）。

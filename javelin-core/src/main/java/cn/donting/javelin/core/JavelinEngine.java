@@ -18,7 +18,6 @@ import cn.donting.javelin.core.render.RenderView;
 import cn.donting.javelin.core.render.RenderingSystem;
 import cn.donting.javelin.core.render.material.LightingModel;
 import cn.donting.javelin.core.render.rt.RTDenoiser;
-import cn.donting.javelin.core.render.rt.RTGIPass;
 import cn.donting.javelin.core.render.rt.RTReflectPass;
 import cn.donting.javelin.core.render.rt.RTShadowPass;
 import cn.donting.javelin.core.render.material.DefaultMaterial;
@@ -105,10 +104,9 @@ public class JavelinEngine {
     private PostProcessSetup postProcessSetup;
     /** 光追阴影可见性图 Pass（P4-06 B5；仅 ray query 设备进图） */
     private RTShadowPass rtShadowPass;
-    private RTGIPass rtgiPass;
     /** 光追镜面反射 Pass（P4-06 B9；仅 ray query + 混合管线进图） */
     private RTReflectPass rtReflectPass;
-    /** 光追降噪共享执行器（P4-06 B8；GI 与反射 Pass 共用，shutdown 显式释放） */
+    /** 光追降噪共享执行器（P4-06 B8；阴影与反射 Pass 共用，shutdown 显式释放） */
     private RTDenoiser rtDenoiser;
     /** FORWARD 档忽略 SSAO 的 warn 一次性标记（applyRenderSettings 高频调用，不刷日志） */
     private boolean ssaoForwardWarned;
@@ -586,15 +584,11 @@ public class JavelinEngine {
         // 档位不在这里置默认：光追是**场景显式开关**，归 Environment 组件的三项（rtShadow /
         // rtgi / rtReflection），由 SceneRenderBridge 值变下传。组合根只负责挂 Pass。
         if (profile != PipelineProfile.FORWARD && device().rayQueryEnabled()) {
-            // 光追降噪（B8）：阴影/GI/反射共用的时域累积 + ATrous 执行器（着色器
-            // core/rt/rtdenoise.compute；三 Pass 同一实例，close 统一释放）
+            // 光追降噪（B8）：阴影/反射共用的时域累积 + ATrous 执行器（着色器
+            // core/rt/rtdenoise.compute；两 Pass 同一实例，close 统一释放）
             rtDenoiser = new RTDenoiser(device(), renderingSystem, assetManager);
             rtShadowPass = new RTShadowPass(device(), renderingSystem, assetManager, rtDenoiser);
             pipeline.addPass(rtShadowPass, GBufferPass.SHADER_PASS_NAME);
-            // 光追漫反射 GI（B7）：同一锚点（GBuffer 之后、Lighting 之前），与 RTShadow 互不依赖。
-            // 命中点反查屏幕 G-Buffer，所以同样要求混合管线
-            rtgiPass = new RTGIPass(device(), renderingSystem, assetManager, rtDenoiser);
-            pipeline.addPass(rtgiPass, GBufferPass.SHADER_PASS_NAME);
             // 光追镜面反射（B9）：同一锚点。唯一需要相机世界位置的 RT Pass（反射方向依赖眼睛位置），
             // 也唯一读 G-Buffer 材质通道（roughness 决定 lobe 宽度）
             rtReflectPass = new RTReflectPass(device(), renderingSystem, assetManager, rtDenoiser);

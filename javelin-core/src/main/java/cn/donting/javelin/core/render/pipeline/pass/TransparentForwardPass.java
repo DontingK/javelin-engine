@@ -54,7 +54,8 @@ public class TransparentForwardPass extends AbstractForwardPass {
             // 恒声明、不按 mode 门控：图惰性创建（无 UploadData，布局停 UNDEFINED），mode=0
             // 时无人声明就永不转换，描述符已按 SHADER_READ_ONLY 写好 → 静态判访问撞 09600
             pass.addTextureRead(rs.rtShadowFor(view.name()));
-            // 光追 GI 辐照度图（P4-06 B7）：RTGIPass 写 → 本 Pass 读（环境项消费）；同上恒声明
+            // 光追 GI 辐照度图（binding13 消费契约占位；像素域 RTGI 退役 2026-11-29，
+            // 恒声明维持布局转换，着色端按 rtgiParams.x=0 不采样）
             pass.addTextureRead(rs.rtgiFor(view.name()));
             // 光追镜面反射图（P4-06 B9）：RTReflectPass 写 → 本 Pass 读（环境镜面消费）；同上恒声明
             pass.addTextureRead(rs.rtreflectFor(view.name()));

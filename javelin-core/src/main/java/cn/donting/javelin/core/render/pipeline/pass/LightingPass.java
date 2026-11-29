@@ -154,7 +154,9 @@ public class LightingPass implements RenderPass {
             // UNDEFINED），mode=0 时若这里不声明就再没人转换，而 set1 描述符已按
             // SHADER_READ_ONLY 写好 → 着色器分支静态判访问即撞 09600（Pitfalls #37 同型）
             pass.addTextureRead(rs.rtShadowFor(view.name()));
-            // 光追 GI 辐照度图（P4-06 B7）：RTGIPass 写 → Lighting 读（环境项消费）；同上恒声明
+            // 光追 GI 辐照度图（binding13 消费契约占位）：像素域 RTGI 退役（2026-11-29），
+            // UE 供给链落成前无生产者——恒声明维持布局转换（同上 09600 口径），着色端按
+            // rtgiParams.x=0 不采样
             pass.addTextureRead(rs.rtgiFor(view.name()));
             // 光追镜面反射图（P4-06 B9）：RTReflectPass 写 → Lighting 读（环境镜面消费）；同上恒声明
             pass.addTextureRead(rs.rtreflectFor(view.name()));

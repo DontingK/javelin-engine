@@ -1,5 +1,6 @@
-// 光追时域累积 + 空间降噪（P4-06 B8）：GI（B7）与反射（B9）共用的后处理链，治 4 spp 半球
-// 采样与粗糙面 lobe 抖动的单帧噪点。
+// 光追时域累积 + 空间降噪（P4-06 B8）：阴影（B5）与反射（B9）共用的后处理链，治时域
+// 闪烁与粗糙面 lobe 抖动的单帧噪点。GI 链（B7，含低分辐照度缓存两模式）已随像素域
+// RTGI 退役删除（2026-11-29，Lumen 重构清场）。
 //
 // 链条形态（每视口，半分辨率 RGBA16F，五段 dispatch 全在各自的 RenderGraph compute Pass 里）：
 //   ① rtgi/rtreflect.compute 产 raw → ② 本着色器 MODE_TEMPORAL：重投影采上帧历史 +
@@ -57,13 +58,6 @@ const int MODE_ATROUS = 1;
 // MODE_COPY = 2：1:1 纹素拷贝（RT 阴影链专用——二值可见性不走 ATrous，temporal 后
 // 直接拷回消费图；原因见 RTShadowPass 注释）
 const int MODE_COPY = 2;
-// MODE_LOW_ACCUM = 3：低分辨率辐照度缓存累积（Lumen-lite screen-space radiance cache，
-// 2026-11-28 十二修）。uIn = 半分辨率 raw，uIn2 = 上帧低分缓存，uOut = 本帧低分缓存。
-// 一个低分格子覆盖 ratio×ratio 个半分辨率像素（= 2ratio×2ratio 全分辨率），其值 = 该块
-// raw 的均值再与上帧累积。**时序状态只存在这一层**，像素之间的漂移因此天然同步
-const int MODE_LOW_ACCUM = 3;
-// MODE_LOW_UP = 4：低分缓存双线性上采样回半分辨率 GI 消费图（uIn = 低分缓存）
-const int MODE_LOW_UP = 4;
 
 // 时域累积混色下限（真正取值由 push prevJitter.z 按相机运动状态传入，Java 侧定
 // **静止 = 0**、移动 1/32）：地板就是纯累积架构的噪声下限——EWMA 稳态噪声 =
@@ -265,74 +259,9 @@ void atrousFilter(ivec2 px, ivec2 size) {
     imageStore(uOut, px, vec4(sum / wsum, cur.a));
 }
 
-// 低分辨率辐照度缓存累积（Lumen-lite）：每个低分格子 = 一块 raw 的均值 + 上帧累积。
-// 关键点：**唯一带时间状态的地方是这张低分图**，相邻像素读到的是同一格（经双线性插值），
-// 它们的漂移必然同步，不会拼成流动纹理（Pitfalls #63）
-void lowAccumulate(ivec2 lx, ivec2 lsize) {
-    ivec2 semi = textureSize(uIn, 0);
-    int ratio = max(int(semi.x / max(lsize.x, 1)), 1);
-    ivec2 base = lx * ratio;
-    ivec2 center = clamp(base + ivec2(ratio / 2), ivec2(0), semi - 1);
-    vec4 wp = texture(uWorldPos, gUV(center));
-    if (wp.w < 0.5) {
-        // 背景格：无表面，写零并把年龄归零
-        imageStore(uOut, lx, vec4(0.0));
-        return;
-    }
-    // 本格 raw 均值（步进取 ratio/4，最多 4×4 = 16 点覆盖整块）
-    int st = max(ratio / 4, 1);
-    vec3 sum = vec3(0.0);
-    int n = 0;
-    for (int y = 0; y < ratio; y += st) {
-        for (int x = 0; x < ratio; x += st) {
-            ivec2 q = clamp(base + ivec2(x, y), ivec2(0), semi - 1);
-            sum += texelFetch(uIn, q, 0).rgb;
-            n++;
-        }
-    }
-    vec3 cur = n > 0 ? sum / float(n) : texelFetch(uIn, center, 0).rgb;
-
-    if (pc.params.y < 0.5) {
-        imageStore(uOut, lx, vec4(cur, 1.0));
-        return;
-    }
-    vec4 clip = pc.prevViewProj * vec4(wp.xyz, 1.0);
-    if (clip.w <= 1e-5) {
-        imageStore(uOut, lx, vec4(cur, 1.0));
-        return;
-    }
-    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        imageStore(uOut, lx, vec4(cur, 1.0));
-        return;
-    }
-    ivec2 hpx = clamp(ivec2(uv * vec2(lsize)), ivec2(0), lsize - 1);
-    vec4 hist = texelFetch(uIn2, hpx, 0);
-    if (hist.a <= 0.0 || isnan(hist.a) || isinf(hist.a)
-            || any(isnan(hist.rgb)) || any(isinf(hist.rgb))) {
-        imageStore(uOut, lx, vec4(cur, 1.0));
-        return;
-    }
-    // 低分格子本已聚合数十个像素，误容进来的历史影响很小，不再做逐像素位置的严格判据
-    // （那需要逐格的世界位置历史，收益不抵成本）；相机移动由 minFeedback 兜住响应速度。
-    // age 上限 32 与 temporalAccumulate 同口径（物体移动拖尾秒级 → 压到约半秒，详见其注释）
-    float alpha = clamp(1.0 / (min(hist.a, 32.0) + 1.0), clamp(pc.prevJitter.z, 0.0, 1.0), 1.0);
-    vec3 blended = mix(hist.rgb, cur, alpha);
-    imageStore(uOut, lx, debugState() ? vec4(0.5, 0.5, 0.5, hist.a + 1.0)
-                                      : vec4(blended, hist.a + 1.0));
-}
-
-// 低分缓存 → 半分辨率消费图：归一化坐标双线性插值（uIn 绑定 LINEAR 采样器）。
-// 插值使像素值由格值组合而成，相邻像素之间不存在独立的时间状态
-void lowUpsample(ivec2 px, ivec2 size) {
-    vec4 wp = texture(uWorldPos, gUV(px));
-    if (wp.w < 0.5) {
-        imageStore(uOut, px, vec4(0.0));   // 背景：无间接光
-        return;
-    }
-    vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    imageStore(uOut, px, vec4(texture(uIn, uv).rgb, 1.0));
-}
+// 低分辨率辐照度缓存（MODE_LOW_ACCUM / MODE_LOW_UP，Lumen-lite）：**已随像素域 RTGI 退役
+// 删除**（2026-11-29，Lumen 重构清场）——时序状态只存在低分格子上的机制随之作废，
+// 漂移问题的根治归 UE 形态供给链（方差落在 card texel 刷新频率上，不在射线数上）。
 
 void main() {
     ivec2 size = imageSize(uOut);
@@ -342,10 +271,6 @@ void main() {
     }
     if (int(pc.params.x) == MODE_TEMPORAL) {
         temporalAccumulate(px, size);
-    } else if (int(pc.params.x) == MODE_LOW_ACCUM) {
-        lowAccumulate(px, size);
-    } else if (int(pc.params.x) == MODE_LOW_UP) {
-        lowUpsample(px, size);
     } else if (int(pc.params.x) == MODE_COPY) {
         imageStore(uOut, px, texelFetch(uIn, px, 0));
     } else {

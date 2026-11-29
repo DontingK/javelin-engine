@@ -147,21 +147,14 @@ public final class RenderingSystem implements AutoCloseable {
      */
     static final int LIGHTING_BLOCK_BYTES = 720;
 
-    /** 光追 GI 最大射线距离（世界单位；间接光按 1/d² 衰减，超出即视为通向天空） */
+    /** 光追 GI 最大射线距离（世界单位；像素域 RTGI 退役后无消费方，UE 供给链落成时复用此口径） */
     public static final float RTGI_MAX_DISTANCE = 20.0f;
-    /** 光追 GI 默认档（百分比）：100 = 全替换环境项；下调即与常量环境项混合 */
-    public static final int RTGI_DEFAULT_PERCENT = 100;
 
     /**
-     * 单链旁路开关（2026-11-28 排障用）：{@code --rtGiOff} / {@code --rtReflectOff} 分别
-     * 把 GI / 反射的混合系数强制为 0（Pass 照常派发、纹理照常存在，只让着色端不采）。
-     *
-     * <p>既有 {@code --rtDenoiseBypass} 是三链同关，无法区分「水流」出自 GI 还是反射——
-     * 暗区直射光为零时，反射项（refl × Fresnel）在画面中的相对占比最大，只靠降噪链
-     * 开关容易把反射链的问题误判成 GI 链。</p>
+     * 反射链旁路开关（2026-11-28 排障用）：{@code --rtReflectOff} 把反射的混合系数强制
+     * 为 0（Pass 照常派发、纹理照常存在，只让着色端不采）。GI 链的对应开关随像素域
+     * RTGI 退役删除（2026-11-29）。
      */
-    private static final boolean RTGI_OFF = cn.donting.javelin.core.LaunchArgs
-            .getBoolean("rtGiOff", false);
     private static final boolean RT_REFLECT_OFF = cn.donting.javelin.core.LaunchArgs
             .getBoolean("rtReflectOff", false);
 
@@ -271,8 +264,6 @@ public final class RenderingSystem implements AutoCloseable {
     private final Sampler rtreflectSampler;
     /** 光追阴影模式（百分比）：0 = 关（走 CSM），100 = 全替换，1~99 = 与 CSM 混合。无 ray query 恒 0 */
     private volatile int rtShadowMode;
-    /** 光追 GI 混合系数（百分比）：0 = 关（走常量环境项），100 = 全替换，1~99 = 混合。无 ray query 恒 0 */
-    private volatile int rtgiMode;
     /** 光追反射混合系数（百分比）：0 = 关（无环境镜面），100 = 全量，1~99 = 按份额。无 ray query 恒 0 */
     private volatile int rtReflectMode;
     /**
@@ -284,7 +275,6 @@ public final class RenderingSystem implements AutoCloseable {
         * （rtgi 100% 会把环境项整体替换成空图，选什么环境光档都一样黑）。</p>
      */
     private volatile int rtShadowFill;
-    private volatile int rtgiFill;
     private volatile int rtReflectFill;
     /** G-Buffer 采样器（HYBRID 档 LightingPass 消费；逐像素一一对应，NEAREST + CLAMP） */
     private final Sampler gbufferSampler;
@@ -399,10 +389,6 @@ public final class RenderingSystem implements AutoCloseable {
     private final Map<String, Texture> rtDenoiseHistOtherIndex = new HashMap<>();
     // 每视口光追降噪 ATrous 中转图（P4-06 B8；RGBA16F 半分辨率，key = cameraName#用途）
     private final Map<String, Texture> rtDenoiseScratchTextures = new HashMap<>();
-    // 每视口 GI 辐照度缓存（Lumen-lite screen-space radiance cache）：1/16 分辨率 RGBA16F
-    // ping-pong（key = cameraName#0/1）。时序状态只在这层低分格子上维护——一个格子覆盖
-    // 16×16 全分辨率像素，相邻像素共享同一格值，累积漂移因此在空间上同步
-    private final Map<String, Texture> rtgiLowTextures = new HashMap<>();
     // 每视口 HDR 场景颜色（后处理链非空时，Engine_PostProcess_Design §3.3；惰性创建）
     private final Map<String, Texture> lightingRtTextures = new HashMap<>();
     // 每视口后处理中间 RT（链内非首尾节点输出，§3.4；key = cameraName#节点序）
@@ -511,13 +497,11 @@ public final class RenderingSystem implements AutoCloseable {
         // 光追阴影默认关：由组合根在「混合管线 + 设备支持」时置 1（Forward 档没有 G-Buffer，
         // 图不会产，若误开 1 会采到未渲染的半分辨率图 → 画面全黑阴影）
         this.rtShadowMode = 0;
-        // 光追 GI 图（P4-06 B7）：同样非比较、LINEAR 放大（GI 低频，双线性即空间平滑）
+        // 光追 GI 图采样器（set1 binding13 消费契约槽；LINEAR + CLAMP——GI 低频，双线性即空间平滑）
         this.rtgiSampler = device.createSampler(new SamplerDesc(
                 Filter.LINEAR, Filter.LINEAR, SamplerMipmapMode.LINEAR,
                 SamplerAddressMode.CLAMP_TO_EDGE, SamplerAddressMode.CLAMP_TO_EDGE,
                 SamplerAddressMode.CLAMP_TO_EDGE, 1.0f, 1000.0f));
-        // 光追 GI 默认关：由组合根在「混合管线 + 设备支持」时置档（同 rtShadowMode 的理由）
-        this.rtgiMode = 0;
         // 光追反射图采样器（P4-06 B9，set1 binding15）：与 rtgiSampler 同档（LINEAR + CLAMP）
         this.rtreflectSampler = device.createSampler(new SamplerDesc(
                 Filter.LINEAR, Filter.LINEAR, SamplerMipmapMode.LINEAR,
@@ -880,10 +864,9 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 每视口光追漫反射 GI 辐照度图（P4-06 B7，半分辨率 RGBA16F：rgb = 1-bounce 间接辐照度）。
-     *
-     * <p>尺寸与 {@link #rtShadowFor} 同模式（半分辨率、随交换链惰性创建、resize 换绑）。
-     * {@code rtgiMode = 0} 时着色端不采样，但图仍占位（set1 绑定完整性要求）。</p>
+     * 每视口光追漫反射 GI 辐照度图占位槽（set1 binding13 消费契约）：像素域 RTGI 已随
+     * Lumen 重构退役（2026-11-29），UE 形态供给链（Mesh Cards → Surface Cache）落成前
+     * 无生产者——着色端按 {@code rtgiParams.x = 0} 不采样，图仅为绑定完整性占位。
      */
     public Texture rtgiFor(String cameraName) {
         return rtgiTextures.computeIfAbsent(cameraName, n -> device.createTexture(
@@ -897,38 +880,24 @@ public final class RenderingSystem implements AutoCloseable {
         return rtgiSampler;
     }
 
+    /** 光追 GI 采样器（set1 binding13 消费；LINEAR + CLAMP） */
+    public Sampler rtgiSampler() {
+        return rtgiSampler;
+    }
+
     /**
-     * 每视口 GI 辐照度缓存（Lumen-lite）：1/8 分辨率 RGBA16F ping-pong 代。
-     *
-     * <p>时序累积只在低分格子上维护——相邻像素共享同一格值 ⇒ 累积漂移在空间上同步，
-     * 不再呈现「各自漂移的邻居拼成流动纹理」（Vulkan_Pitfalls #63）。像素值由格值
-     * 双线性插值（{@link #rtgiSampler} LINEAR）得到。</p>
-     *
-     * <p>1/16 → 1/8（2026-11-29 随验修）：1/16 的格 = 半分 8×8 像素，emissive 高亮下
-     * 格均值方差固化成 16×16 全分块噪、ATrous 支撑面跨不动（「好多噪点」实锤）；降档
-     * 后块 = 半分 4×4，ATrous step 1/2 直接盖过。格内聚合点数不变——shader 的
-     * ratio 随尺寸自适应（4），st=ratio/4=1 → 4×4 全采样 16 点。共享状态尺度仍有
-     * 8 全分像素，#63 的漂移同步机制保留。</p>
-     *
-     * @param cameraName 视口名
-     * @param index      ping-pong 代（0/1，调用方按帧奇偶交替）
+     * 光追 GI 档位（退役口径，2026-11-29 随 Lumen 重构清场）：像素域 RTGI Pass 已删，
+     * 档位不再驱动任何 Pass——RTGI 档（间接光全由 GI 供给）下环境项无来源即黑画面，
+     * 由 {@code rtgiParams.x = 0} 显式压零 + SceneRenderBridge 侧退役 warn 提示（红线 15）。
+     * 保留 setter 供桥继续调用（Environment 档位语义不变），UE 供给链落成后恢复档位驱动。
      */
-    public Texture rtgiLowFor(String cameraName, int index) {
-        return rtgiLowTextures.computeIfAbsent(cameraName + "#" + index,
-                n -> device.createTexture(TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
-                        Math.max(1, depthWidth / 8), Math.max(1, depthHeight / 8),
-                        Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
-    }
-
-    /** 光追 GI 混合系数（百分比）：0 = 关（纯常量环境项），100 = 全替换，中间与旧值混合 */
     public void setRtgiMode(int percent) {
-        this.rtgiMode = (percent <= 0 || !device.rayQueryEnabled())
-                ? 0 : Math.min(100, percent);
-        this.rtgiFill = 0;
+        // 退役期恒 0（见上）；组合根/桥不需要感知退役
     }
 
+    /** 光追 GI 档位（恒 0 = 不采 uGi；保留消费端读点，UE 供给链落成后恢复语义） */
     public int rtgiMode() {
-        return rtgiMode;
+        return 0;
     }
 
     /**
@@ -1110,16 +1079,6 @@ public final class RenderingSystem implements AutoCloseable {
     /** 光追阴影 Pass 本帧未派发（无主光 / TLAS 空 / 管线缺失）：着色端回落 CSM */
     public void markRtShadowSkipped() {
         this.rtShadowFill = 0;
-    }
-
-    /** 光追 GI Pass 本帧确认派发 */
-    public void markRtgiApplied(int percent) {
-        this.rtgiFill = Math.max(0, Math.min(100, percent));
-    }
-
-    /** 光追 GI Pass 本帧未派发：环境项回落常量 */
-    public void markRtgiSkipped() {
-        this.rtgiFill = 0;
     }
 
     /** 光追反射 Pass 本帧确认派发 */
@@ -1890,13 +1849,13 @@ public final class RenderingSystem implements AutoCloseable {
                 .putFloat(RT_SHADOW_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));
-        // rtgiParams（@688，P4-06 B7）：x = GI 混合系数（0 关 / 1 全替换环境项）/ y = tMax（GI 有效半径）/
-        // z,w = 全 backbuffer 尺寸（着色端按 gl_FragCoord 1:1 采样半分辨率 GI 图，同 rtParams 的口径）
-        // x 用 rtgiFill（上一帧派发确认）：Pass 未派发时图是初始值，按档位替换环境项会全黑
-        lightingPack.putFloat(RTGI_OFF ? 0.0f : rtgiFill / 100.0f)
+        // rtgiParams（@688，消费契约槽保留）：x = GI 混合系数——像素域 RTGI 退役（2026-11-29）
+        // 恒 0 = 着色端不采 uGi（binding13 图仅为绑定完整性占位）；UE 供给链落成后由新 Pass
+        // 回填。y/z/w 维持原布局（tMax + backbuffer 尺寸），零着色器重导
+        lightingPack.putFloat(0.0f)
                 .putFloat(RTGI_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
-                .putFloat((float) Math.max(1, depthHeight));
+                .putFloat((float) Math.max(1, depthHeight));;
         // reflectParams（@704，P4-06 B9）：x = 反射强度系数（0 关 / 1 全量）/ y = tMax /
         // z,w = 全 backbuffer 尺寸（同 rtParams 口径，按 gl_FragCoord 1:1 采半分辨率图）
         // x 用 rtReflectFill（上一帧派发确认）：Pass 未派发时图是初始值，按档位叠镜面会黑白块
@@ -2473,7 +2432,6 @@ public final class RenderingSystem implements AutoCloseable {
             disposeAll(rtDenoiseHistTextures);
             rtDenoiseHistOtherIndex.clear();
             disposeAll(rtDenoiseScratchTextures);
-            disposeAll(rtgiLowTextures);
             disposeAll(lightingRtTextures);
             disposeAll(postRtTextures);
             disposeAll(bloomRtTextures);
@@ -2646,7 +2604,6 @@ public final class RenderingSystem implements AutoCloseable {
         disposeAll(rtDenoiseHistTextures);
         rtDenoiseHistOtherIndex.clear();
         disposeAll(rtDenoiseScratchTextures);
-        disposeAll(rtgiLowTextures);
         disposeAll(lightingRtTextures);
         disposeAll(postRtTextures);
         disposeAll(bloomRtTextures);
