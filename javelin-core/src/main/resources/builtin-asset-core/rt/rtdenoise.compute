@@ -1,9 +1,10 @@
-// 光追时域累积 + 空间降噪（P4-06 B8）：阴影（B5）与反射（B9）共用的后处理链，治时域
-// 闪烁与粗糙面 lobe 抖动的单帧噪点。GI 链（B7，含低分辐照度缓存两模式）已随像素域
-// RTGI 退役删除（2026-11-29，Lumen 重构清场）。
+// 光追时域累积 + 空间降噪（P4-06 B8）：原为 RT 阴影（B5）/ 反射（B9）共用的后处理链。
+// 2026-11-30 两 Pass 及其 compute 已整体退役删除（效果与 CSM+PCSS 不成正比，主力转 Lumen），
+// 本着色器与 RTDenoiser 暂时闲置、保留给 Lumen U5「像素级时域」（探针收集的重投影/钳制同构）。
+// GI 链（B7，含低分辐照度缓存两模式）已随像素域 RTGI 退役删除（2026-11-29，Lumen 重构清场）。
 //
 // 链条形态（每视口，半分辨率 RGBA16F，五段 dispatch 全在各自的 RenderGraph compute Pass 里）：
-//   ① rtgi/rtreflect.compute 产 raw → ② 本着色器 MODE_TEMPORAL：重投影采上帧历史 +
+//   ① raw 图（原 rtreflect.compute 产出）→ ② 本着色器 MODE_TEMPORAL：重投影采上帧历史 +
 //     世界位置离散度权重 → 写新历史 → ③/④ 本着色器 MODE_ATROUS：5×5 保边核两迭代
 //     （历史 → scratch → 历史）→ ⑤ 主渲染消费的最终图由 RTDenoiser 收尾段写入。
 //

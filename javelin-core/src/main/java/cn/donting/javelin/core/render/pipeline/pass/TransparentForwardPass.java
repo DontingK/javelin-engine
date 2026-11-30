@@ -50,14 +50,13 @@ public class TransparentForwardPass extends AbstractForwardPass {
             // 主光阴影图采样读（批次④）：set1 binding4 消费同 Opaque——依赖声明建
             // Shadow→Transparent 边；恒声明保结构稳定（未采时零成本）
             pass.addTextureRead(rs.shadowMapFor(view.name()));
-            // 光追阴影图（P4-06 B5）：RTShadowPass 写 → 本 Pass 读，建依赖。
-            // 恒声明、不按 mode 门控：图惰性创建（无 UploadData，布局停 UNDEFINED），mode=0
-            // 时无人声明就永不转换，描述符已按 SHADER_READ_ONLY 写好 → 静态判访问撞 09600
+            // 光追阴影图退役占位（RTShadowPass 2026-11-30 删除）：恒声明维持布局转换，
+            // 着色端按 rtParams.x=0 不采
             pass.addTextureRead(rs.rtShadowFor(view.name()));
             // 光追 GI 辐照度图（binding13 消费契约占位；像素域 RTGI 退役 2026-11-29，
             // 恒声明维持布局转换，着色端按 rtgiParams.x=0 不采样）
             pass.addTextureRead(rs.rtgiFor(view.name()));
-            // 光追镜面反射图（P4-06 B9）：RTReflectPass 写 → 本 Pass 读（环境镜面消费）；同上恒声明
+            // 光追反射图退役占位（RTReflectPass 2026-11-30 删除）：同上恒声明，等 Lumen U4 回填
             pass.addTextureRead(rs.rtreflectFor(view.name()));
             int uboOffset = view.uboOffset();
             float tpf = ctx.frame().tpf();

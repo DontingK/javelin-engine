@@ -172,20 +172,22 @@ public class ShaderImporterTest {
     }
 
     /**
-     * P4-06 B9：反射是 PBR 的环境镜面来源。守卫四件事——UBO 新字段、binding15 声明、
-     * Fresnel 环境份额（fEnv）与开关门控；`reflectParams.x = 0` 时整段不进（不采样未装配的图）。
+     * P4-06 B9 反射段已退役（2026-11-30 RTReflectPass 删除）：守卫「槽保留、消费段移除」——
+     * {@code reflectParams} 与 binding15 声明仍在（UBO 偏移与 set1 布局不动），但 Fresnel 环境镜面
+     * 注入整段删掉（{@code reflectParams.x} 恒 0，环境镜面待 Lumen U4 命中采样重建）。
      */
     @Test
-    public void pbrStageConsumesRadianceReflection() {
+    public void pbrStageRetiredReflectionChannel() {
         String pbr = ShaderInjector.inject("#version 450\nvoid main() {}\n",
                 java.util.List.of(), LightingModel.PBR, "pbr.frag", "fs");
-        assertTrue(pbr.contains("vec4 reflectParams;"), "LightingParamsBlock 缺 reflectParams 通道");
+        assertTrue(pbr.contains("vec4 reflectParams;"), "LightingParamsBlock 应保留 reflectParams 槽（保偏移）");
         assertTrue(pbr.contains("layout(set = 1, binding = 15) uniform sampler2D rtReflectMap;"),
-                "缺 binding15 反射图声明");
-        assertTrue(pbr.contains("if (lighting.reflectParams.x > 0.001) {"), "反射段缺开关门控");
-        assertTrue(pbr.contains("vec3 fEnv = f0 + (max(vec3(1.0 - rough), f0) - f0)"),
-                "缺粗糙度修正的 Fresnel 环境份额");
-        assertTrue(pbr.contains("result += refl * fEnv"), "反射未计入结果（环境镜面缺失）");
+                "binding15 声明应保留（set1 绑定完整性）");
+        assertFalse(pbr.contains("if (lighting.reflectParams.x > 0.001) {"), "反射消费段应已移除");
+        assertFalse(pbr.contains("vec3 fEnv = f0 + (max(vec3(1.0 - rough), f0) - f0)"),
+                "Fresnel 环境份额应已移除");
+        assertFalse(pbr.contains("result += refl * fEnv"), "环境镜面注入应已移除");
+        assertFalse(pbr.contains("rtShadow = texture(rtShadowMap"), "光追阴影采样应已移除（走 CSM）");
     }
 
     /**

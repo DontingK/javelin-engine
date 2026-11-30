@@ -137,9 +137,9 @@ public final class ShaderInjector {
                 vec4 shadowParams2;
                 vec4 cascadeInvZ;
                 vec4 contactParams;   // x = 开关(0/1)，y = tMax，z = 强度，w = 步数（REND-21-C2）
-                vec4 rtParams;        // x = 混合系数(0 纯 CSM / 1 全替换 / 中间混合)，y = tMax，z,w = 全 backbuffer 尺寸（P4-06 B5）
+                vec4 rtParams;        // 退役占位（RTShadowPass 2026-11-30 删，x 恒 0）；y=tMax，z,w=backbuffer 尺寸保偏移
                 vec4 rtgiParams;      // x = GI 混合系数(0 关 / 1 全替换环境项)，y = tMax，z,w = 全 backbuffer 尺寸（P4-06 B7）
-                vec4 reflectParams;   // x = 反射强度(0 关 / 1 全量)，y = tMax，z,w = 全 backbuffer 尺寸（P4-06 B9）
+                vec4 reflectParams;   // 退役占位（RTReflectPass 2026-11-30 删，x 恒 0，等 Lumen U4 回填）；y/z/w 保偏移
             } lighting;
             layout(std430, set = 1, binding = 1) readonly buffer lightList {
                 vec4 lights[];
@@ -155,16 +155,16 @@ public final class ShaderInjector {
             // 0/1 可见性（REND-21-C1）
             layout(set = 1, binding = 11) uniform sampler2D shadowMapRaw;
 
-            // 光追阴影可见性图（P4-06 B5，半分辨率 R8：1 = 受光 / 0 = 遮挡）。材质 shader 只
-            // 采样、不参与求交——求交在 RTShadowPass 的 compute 里；rtParams.x=0 时整段不进。
+            // 光追阴影图退役占位（RTShadowPass 2026-11-30 删除）：保留声明只为 set1 绑定
+            // 完整性（rtParams 槽仍在、x 恒 0），着色端不再采样；主光阴影走 CSM
             layout(set = 1, binding = 12) uniform sampler2D rtShadowMap;
 
             // 光追 GI 辐照度图（P4-06 B7，半分辨率 RGBA16F：1-bounce 间接辐照度）。与 rtShadowMap
             // 同口径：按 gl_FragCoord 归一全 backbuffer 1:1 采样；rtgiParams.x=0 时不采样。
             layout(set = 1, binding = 13) uniform sampler2D rtgiMap;
 
-            // 光追镜面反射图（P4-06 B9，半分辨率 RGBA16F：rgb = 反射辐射度，a = 命中置信）。
-            // PBR 注入段按 Fresnel 份额乘进环境镜面项；reflectParams.x=0 时不采样。
+            // 光追反射图退役占位（RTReflectPass 2026-11-30 删除）：保留声明只为 set1 绑定
+            // 完整性（reflectParams 槽仍在、x 恒 0），着色端不再采样；等 Lumen U4 回填
             layout(set = 1, binding = 15) uniform sampler2D rtReflectMap;
 
             // per-object 接收阴影标志（变体实现见 RECEIVE_SHADOW_PUSH / RECEIVE_SHADOW_GBUFFER）
@@ -319,50 +319,37 @@ public final class ShaderInjector {
                     vec3 L = -normalize(lighting.directional[2 * i].xyz);
                     float ndl = max(dot(viewNormal, L), 0.0);
                     float shadow = 1.0;
-                    // 主光 CSM 阴影（四期 §4.5）：槽 0 castShadow 位门控 + per-object
-                    // javelinReceiveShadow（§3.6）；按 -viewPos.z 选级联（超出末级联恒受光），
-                    // 相邻级联混合带内 mix 两张（接缝软化）
                     if (i == 0 && ndl > 0.0 && lighting.directional[0].w > 0.5
                             && javelinReceiveShadow() > 0.5) {
-                        // 光追档（P4-06 B5）：rtParams.x 是混合系数（0 = 纯 CSM / 1 = 全替换 / 中间两路混）。
-                        // CSM 路只在非全替换时算，省掉全替换档的级联选择与 PCF；阴影强度统一在末尾乘，
-                        // 保证两路口径一致（RT 档也不再绕过 shadowParams.z）
-                        float rtMix = clamp(lighting.rtParams.x, 0.0, 1.0);
-                        float csmShadow = 1.0;
-                        if (rtMix < 0.999) {
-                            int cc = int(lighting.zParams.w);
-                            float dist = -viewPos.z;
-                            int idx = -1;
-                            for (int k = 0; k < cc; k++) {
-                                if (dist < lighting.cascadeSplits[k]) {
-                                    idx = k;
-                                    break;
-                                }
-                            }
-                            if (idx >= 0) {
-                                float pcfShadow = javelinCascadeShadow(idx, worldPos);
-                                float splitFar = lighting.cascadeSplits[idx];
-                                float blendPct = lighting.shadowParams2.z;
-                                if (idx + 1 < cc && blendPct > 0.0) {
-                                    float blendStart = splitFar * (1.0 - blendPct);
-                                    if (dist > blendStart) {
-                                        float t = (dist - blendStart) / max(splitFar - blendStart, 1e-6);
-                                        pcfShadow = mix(pcfShadow,
-                                                javelinCascadeShadow(idx + 1, worldPos), t);
-                                    }
-                                }
-                                csmShadow = pcfShadow;
+                        // 主光 CSM 阴影（四期 §4.5）：槽 0 castShadow 位门控 + per-object
+                        // javelinReceiveShadow（§3.6）；按 -viewPos.z 选级联（超出末级联恒受光），
+                        // 相邻级联混合带内 mix 两张（接缝软化）
+                        // 光追阴影档 2026-11-30 退役（RTShadowPass 删除）：原 rtMix 两路混合整段
+                        // 移除，shadowFactor 恒等于 CSM；rtParams/rtShadowMap 槽保留仅为布局稳定
+                        int cc = int(lighting.zParams.w);
+                        float dist = -viewPos.z;
+                        int idx = -1;
+                        for (int k = 0; k < cc; k++) {
+                            if (dist < lighting.cascadeSplits[k]) {
+                                idx = k;
+                                break;
                             }
                         }
-                        // 光追路：可见性图覆盖全视口，不受级联盒与 shadowDistance 限制；
-                        // 图是半分辨率全屏纹理，uv 用 gl_FragCoord 归一到全 backbuffer
-                        float rtShadow = 1.0;
-                        if (rtMix > 0.001) {
-                            vec2 rtUV = gl_FragCoord.xy / max(lighting.rtParams.zw, vec2(1.0));
-                            rtShadow = texture(rtShadowMap, rtUV).r;
+                        float shadowFactor = 1.0;
+                        if (idx >= 0) {
+                            float pcfShadow = javelinCascadeShadow(idx, worldPos);
+                            float splitFar = lighting.cascadeSplits[idx];
+                            float blendPct = lighting.shadowParams2.z;
+                            if (idx + 1 < cc && blendPct > 0.0) {
+                                float blendStart = splitFar * (1.0 - blendPct);
+                                if (dist > blendStart) {
+                                    float t = (dist - blendStart) / max(splitFar - blendStart, 1e-6);
+                                    pcfShadow = mix(pcfShadow,
+                                            javelinCascadeShadow(idx + 1, worldPos), t);
+                                }
+                            }
+                            shadowFactor = pcfShadow;
                         }
-                        float shadowFactor = rtMix <= 0.001 ? csmShadow
-                                : (rtMix >= 0.999 ? rtShadow : mix(csmShadow, rtShadow, rtMix));
                         // 阴影强度：1 = 原强度；0 = 视觉等同关影（遮挡处保留 1-strength）
                         shadow = mix(1.0, shadowFactor, lighting.shadowParams.z);
                     }
@@ -502,66 +489,50 @@ public final class ShaderInjector {
                 vec3 f0 = mix(vec3(0.04), albedo, metal);
                 vec3 diffuse = albedo * (1.0 - metal);
                 vec3 V = normalize(-viewPos);
-                // 环境项：常量基线 → 光追 GI 混合（这里只取漫反射份额，环境镜面由 RT 反射图
-                // 供给（P4-06 B9，见下方 fEnv 段），完整 IBL 归 REND-16）。
-                // GI 不乘 rtShadowMap（阴影区反弹光本就存在，乘了阴影成纯黑，2026-11-28 实测回归）
+                // 环境项：常量基线 → 光追 GI 混合（只取漫反射份额）。环境镜面原由 RT 反射图
+                // 供给（P4-06 B9），2026-11-30 随 RTReflectPass 退役整段移除——roughness 面
+                // 目前没有环境反射，待 Lumen U4 命中采样 FinalLightingAtlas 后重建（REND-16 IBL 同批）。
+                // GI 不乘阴影可见性（阴影区反弹光本就存在，乘了阴影成纯黑，2026-11-28 实测回归）
                 vec3 ambientBase = lighting.ambient.rgb * lighting.ambient.a;
                 if (lighting.rtgiParams.x > 0.001) {
                     vec2 giUV = gl_FragCoord.xy / max(lighting.rtgiParams.zw, vec2(1.0));
                     ambientBase = mix(ambientBase, texture(rtgiMap, giUV).rgb, lighting.rtgiParams.x);
                 }
                 vec3 result = ambientBase * diffuse;
-                // 环境镜面（P4-06 B9）：RT 反射图按 Fresnel 份额计入。粗糙度越高 Fresnel 越向 1
-                // 收敛（能量摊进宽 lobe）而镜面强度越衰减——单射线近似下这是唯一能让粗糙面
-                // 不出现"镜面锐利反射"的压制项。
-                if (lighting.reflectParams.x > 0.001) {
-                    float NoV = max(dot(normalize(viewNormal), V), 1e-4);
-                    vec3 fEnv = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - NoV, 5.0);
-                    vec2 reflUV = gl_FragCoord.xy / max(lighting.reflectParams.zw, vec2(1.0));
-                    vec3 refl = texture(rtReflectMap, reflUV).rgb;
-                    result += refl * fEnv * (1.0 - 0.5 * rough * rough) * lighting.reflectParams.x;
-                }
+                // 环境镜面（P4-06 B9）2026-11-30 退役：RTReflectPass 删除后无供给，
+                // reflectParams.x 恒 0（原 Fresnel × rtReflectMap 注入段整段移除）；
+                // 反射待 Lumen U4 命中采样 FinalLightingAtlas 后重建
                 for (int i = 0; i < lighting.lightCounts.x; i++) {
                     vec3 L = -normalize(lighting.directional[2 * i].xyz);
                     float ndl = max(dot(viewNormal, L), 0.0);
                     float shadow = 1.0;
-                    // 主光阴影（与 Lambert 段同口径：CSM 级联 + 混合带，或 RT 可见性图按系数混合）
+                    // 主光阴影（与 Lambert 段同口径：纯 CSM 级联 + 混合带；RT 阴影档已退役）
                     if (i == 0 && ndl > 0.0 && lighting.directional[0].w > 0.5
                             && javelinReceiveShadow() > 0.5) {
-                        float rtMix = clamp(lighting.rtParams.x, 0.0, 1.0);
-                        float csmShadow = 1.0;
-                        if (rtMix < 0.999) {
-                            int cc = int(lighting.zParams.w);
-                            float dist = -viewPos.z;
-                            int idx = -1;
-                            for (int k = 0; k < cc; k++) {
-                                if (dist < lighting.cascadeSplits[k]) {
-                                    idx = k;
-                                    break;
-                                }
-                            }
-                            if (idx >= 0) {
-                                float pcfShadow = javelinCascadeShadow(idx, worldPos);
-                                float splitFar = lighting.cascadeSplits[idx];
-                                float blendPct = lighting.shadowParams2.z;
-                                if (idx + 1 < cc && blendPct > 0.0) {
-                                    float blendStart = splitFar * (1.0 - blendPct);
-                                    if (dist > blendStart) {
-                                        float t = (dist - blendStart) / max(splitFar - blendStart, 1e-6);
-                                        pcfShadow = mix(pcfShadow,
-                                                javelinCascadeShadow(idx + 1, worldPos), t);
-                                    }
-                                }
-                                csmShadow = pcfShadow;
+                        int cc = int(lighting.zParams.w);
+                        float dist = -viewPos.z;
+                        int idx = -1;
+                        for (int k = 0; k < cc; k++) {
+                            if (dist < lighting.cascadeSplits[k]) {
+                                idx = k;
+                                break;
                             }
                         }
-                        float rtShadow = 1.0;
-                        if (rtMix > 0.001) {
-                            vec2 rtUV = gl_FragCoord.xy / max(lighting.rtParams.zw, vec2(1.0));
-                            rtShadow = texture(rtShadowMap, rtUV).r;
+                        float shadowFactor = 1.0;
+                        if (idx >= 0) {
+                            float pcfShadow = javelinCascadeShadow(idx, worldPos);
+                            float splitFar = lighting.cascadeSplits[idx];
+                            float blendPct = lighting.shadowParams2.z;
+                            if (idx + 1 < cc && blendPct > 0.0) {
+                                float blendStart = splitFar * (1.0 - blendPct);
+                                if (dist > blendStart) {
+                                    float t = (dist - blendStart) / max(splitFar - blendStart, 1e-6);
+                                    pcfShadow = mix(pcfShadow,
+                                            javelinCascadeShadow(idx + 1, worldPos), t);
+                                }
+                            }
+                            shadowFactor = pcfShadow;
                         }
-                        float shadowFactor = rtMix <= 0.001 ? csmShadow
-                                : (rtMix >= 0.999 ? rtShadow : mix(csmShadow, rtShadow, rtMix));
                         shadow = mix(1.0, shadowFactor, lighting.shadowParams.z);
                     }
                     result += lighting.directional[2 * i + 1].rgb * lighting.directional[2 * i + 1].a

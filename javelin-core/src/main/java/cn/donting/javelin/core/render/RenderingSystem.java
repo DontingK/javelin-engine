@@ -150,18 +150,8 @@ public final class RenderingSystem implements AutoCloseable {
     /** 光追 GI 最大射线距离（世界单位；像素域 RTGI 退役后无消费方，UE 供给链落成时复用此口径） */
     public static final float RTGI_MAX_DISTANCE = 20.0f;
 
-    /**
-     * 反射链旁路开关（2026-11-28 排障用）：{@code --rtReflectOff} 把反射的混合系数强制
-     * 为 0（Pass 照常派发、纹理照常存在，只让着色端不采）。GI 链的对应开关随像素域
-     * RTGI 退役删除（2026-11-29）。
-     */
-    private static final boolean RT_REFLECT_OFF = cn.donting.javelin.core.LaunchArgs
-            .getBoolean("rtReflectOff", false);
-
-    /** 光追反射最大射线距离（世界单位；远大于 GI——镜子里能看到整条走廊的尽头） */
+    /** 光追反射最大射线距离（世界单位；未消费——reflectParams.y 布局槽保留，U4 命中采样复用此口径） */
     public static final float RT_REFLECT_MAX_DISTANCE = 100.0f;
-    /** 光追反射默认档（百分比）：100 = 全量环境镜面；0 = 关（PBR 只剩直接光高光） */
-    public static final int RT_REFLECT_DEFAULT_PERCENT = 100;
 
     /** 接触阴影最大步进距离（世界单位，约 20cm；REND-21-C2 §4 P4，v0.4 由 0.35 收到 0.2——凸曲面曲率误命中随距离线性增长） */
     static final float CONTACT_SHADOW_MAX_DISTANCE = 0.2f;
@@ -248,8 +238,8 @@ public final class RenderingSystem implements AutoCloseable {
      */
     private final Sampler shadowRawSampler;
     /**
-     * 光追阴影图采样器（P4-06 B5，set1 binding12）：半分辨率可见性图 → 全分辨率放大用
-     * LINEAR + CLAMP（nearest 放大在材质边缘出块状）；非比较采样器，故与 shadowSampler 分开。
+     * 光追阴影图采样器（set1 binding12 退役占位，2026-11-30 随 RTShadowPass 删除）：绑定完整性
+     * 需要，着色端已不再采样（{@code rtParams.x} 恒 0）。
      */
     private final Sampler rtShadowSampler;
     /**
@@ -258,24 +248,10 @@ public final class RenderingSystem implements AutoCloseable {
      */
     private final Sampler rtgiSampler;
     /**
-     * 光追镜面反射图采样器（P4-06 B9，set1 binding15）：半分辨率 RGBA16F → 全分辨率放大用
-     * LINEAR + CLAMP（反射本身是高频量，双线性在这里只是分辨率补偿，锐度靠图的半分辨率上限）。
+     * 光追镜面反射图采样器（set1 binding15 退役占位，2026-11-30 随 RTReflectPass 删除）：绑定
+     * 完整性需要，着色端已不再采样（{@code reflectParams.x} 恒 0，环境镜面待 Lumen U4 回填）。
      */
     private final Sampler rtreflectSampler;
-    /** 光追阴影模式（百分比）：0 = 关（走 CSM），100 = 全替换，1~99 = 与 CSM 混合。无 ray query 恒 0 */
-    private volatile int rtShadowMode;
-    /** 光追反射混合系数（百分比）：0 = 关（无环境镜面），100 = 全量，1~99 = 按份额。无 ray query 恒 0 */
-    private volatile int rtReflectMode;
-    /**
-     * 着色端实际采用的混合系数（**上一帧 Pass 派发确认的结果**；0 = 本帧图里没有数据，回落旧路）。
-     *
-     * <p>与上面的档位分离：档位是用户意图，Fill 是「这张图本帧真的被 compute 写过」。TLAS 无实例
-     * / 无主光 / 管线缺失时 Pass 直接不派发，图保持初始化值（读出来全 0），若仍按档位采样，
-        * 阴影因子与环境项会被 0 整个乘掉——实测表现为**全场景纯黑且与环境光模式无关**
-        * （rtgi 100% 会把环境项整体替换成空图，选什么环境光档都一样黑）。</p>
-     */
-    private volatile int rtShadowFill;
-    private volatile int rtReflectFill;
     /** G-Buffer 采样器（HYBRID 档 LightingPass 消费；逐像素一一对应，NEAREST + CLAMP） */
     private final Sampler gbufferSampler;
     /** 末帧主光阴影是否生效（主光存在且 castShadow）——ShadowPass 挂点判据（全局，与视口无关） */
@@ -489,25 +465,21 @@ public final class RenderingSystem implements AutoCloseable {
                 Filter.NEAREST, Filter.NEAREST, SamplerMipmapMode.NEAREST,
                 SamplerAddressMode.CLAMP_TO_EDGE, SamplerAddressMode.CLAMP_TO_EDGE,
                 SamplerAddressMode.CLAMP_TO_EDGE, 1.0f, 1000.0f));
-        // 光追阴影图（P4-06 B5）：非比较、LINEAR 放大
+        // 光追阴影图采样器（binding12 退役占位，仅绑定完整性；着色端 rtParams.x 恒 0 不采）
         this.rtShadowSampler = device.createSampler(new SamplerDesc(
                 Filter.LINEAR, Filter.LINEAR, SamplerMipmapMode.LINEAR,
                 SamplerAddressMode.CLAMP_TO_EDGE, SamplerAddressMode.CLAMP_TO_EDGE,
                 SamplerAddressMode.CLAMP_TO_EDGE, 1.0f, 1000.0f));
-        // 光追阴影默认关：由组合根在「混合管线 + 设备支持」时置 1（Forward 档没有 G-Buffer，
-        // 图不会产，若误开 1 会采到未渲染的半分辨率图 → 画面全黑阴影）
-        this.rtShadowMode = 0;
         // 光追 GI 图采样器（set1 binding13 消费契约槽；LINEAR + CLAMP——GI 低频，双线性即空间平滑）
         this.rtgiSampler = device.createSampler(new SamplerDesc(
                 Filter.LINEAR, Filter.LINEAR, SamplerMipmapMode.LINEAR,
                 SamplerAddressMode.CLAMP_TO_EDGE, SamplerAddressMode.CLAMP_TO_EDGE,
                 SamplerAddressMode.CLAMP_TO_EDGE, 1.0f, 1000.0f));
-        // 光追反射图采样器（P4-06 B9，set1 binding15）：与 rtgiSampler 同档（LINEAR + CLAMP）
+        // 光追反射图采样器（binding15 退役占位，仅绑定完整性；reflectParams.x 恒 0 不采）
         this.rtreflectSampler = device.createSampler(new SamplerDesc(
                 Filter.LINEAR, Filter.LINEAR, SamplerMipmapMode.LINEAR,
                 SamplerAddressMode.CLAMP_TO_EDGE, SamplerAddressMode.CLAMP_TO_EDGE,
                 SamplerAddressMode.CLAMP_TO_EDGE, 1.0f, 1000.0f));
-        this.rtReflectMode = 0;
         // G-Buffer 采样器（HYBRID 档）：LightingPass 全屏逐像素读 G-Buffer——
         // 无缩放无 mip，NEAREST + CLAMP 最省且与写入像素一一对应
         this.gbufferSampler = device.createSampler(new SamplerDesc(
@@ -844,12 +816,9 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 每视口光追阴影可见性图（P4-06 B5，半分辨率 RGBA16F：r = 可见性，1 = 可见 / 0 = 遮挡）。
-     *
-     * <p>尺寸随交换链（半分辨率），与 gbuffer/depth 同模式惰性创建、resize 换绑。
-     * {@code rtShadowMode = 0} 时着色端不采样，但仍占位（set1 绑定完整性要求）。
-     * 格式 R8 → RGBA16F（2026-11-28，REND-23-F）：光源锥内方向逐帧抖动后
-     * 接 B8 降噪链，时域累积把二值可见性平均成灰阶——阴影边缘抗锯齿。</p>
+     * 每视口光追阴影可见性图占位槽（set1 binding12 消费契约）：RTShadowPass 已于 2026-11-30
+     * 删除（主光阴影回归 CSM+PCSS），无生产者——着色端按 {@code rtParams.x = 0} 不采样，
+     * 图仅为绑定完整性占位。
      */
     public Texture rtShadowFor(String cameraName) {
         return rtShadowTextures.computeIfAbsent(cameraName, n -> device.createTexture(
@@ -858,7 +827,7 @@ public final class RenderingSystem implements AutoCloseable {
                         Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
     }
 
-    /** 光追阴影采样器（set1 binding12 消费） */
+    /** 光追阴影采样器（set1 binding12 占位） */
     public Sampler rtShadowSampler() {
         return rtShadowSampler;
     }
@@ -896,10 +865,9 @@ public final class RenderingSystem implements AutoCloseable {
     }
 
     /**
-     * 每视口光追镜面反射图（P4-06 B9，半分辨率 RGBA16F：rgb = 反射辐射度，a = 命中置信）。
-     *
-     * <p>尺寸与 {@link #rtgiFor} 同模式（半分辨率、随交换链惰性创建、resize 换绑）。
-     * {@code rtReflectMode = 0} 时着色端不采样，但图仍占位（set1 绑定完整性要求）。</p>
+     * 每视口光追镜面反射图占位槽（set1 binding15 消费契约）：RTReflectPass 已于 2026-11-30
+     * 删除（反射归 Lumen U4 命中采样 FinalLightingAtlas 重建），无生产者——着色端按
+     * {@code reflectParams.x = 0} 不采样，图仅为绑定完整性占位。
      */
     public Texture rtreflectFor(String cameraName) {
         return rtreflectTextures.computeIfAbsent(cameraName, n -> device.createTexture(
@@ -908,20 +876,9 @@ public final class RenderingSystem implements AutoCloseable {
                         Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
     }
 
-    /** 光追反射采样器（set1 binding15 消费；LINEAR + CLAMP） */
+    /** 光追反射采样器（set1 binding15 占位；LINEAR + CLAMP） */
     public Sampler rtreflectSampler() {
         return rtreflectSampler;
-    }
-
-    /** 光追反射混合系数（百分比）：0 = 关（无环境镜面），100 = 全量。无 ray query 恒 0 */
-    public void setRtReflectMode(int percent) {
-        this.rtReflectMode = (percent <= 0 || !device.rayQueryEnabled())
-                ? 0 : Math.min(100, percent);
-        this.rtReflectFill = 0;
-    }
-
-    public int rtReflectMode() {
-        return rtReflectMode;
     }
 
     // ═══ 光追降噪（P4-06 B8，RTDenoiser 消费）═══
@@ -1054,38 +1011,6 @@ public final class RenderingSystem implements AutoCloseable {
         return new org.joml.Vector3f(giSkyColor.r * giSkyIntensity,
                 giSkyColor.g * giSkyIntensity, giSkyColor.b * giSkyIntensity);
     }
-    /** 光追阴影混合系数（百分比）：0 = 关（纯 CSM），100 = 全替换，1~99 = 与 CSM 按比例混合 */
-    public void setRtShadowMode(int percent) {
-        this.rtShadowMode = (percent <= 0 || !device.rayQueryEnabled())
-                ? 0 : Math.min(100, percent);
-        // 改档即作废上一帧的生效值：等波形 Pass 下次派发确认（免得新档在空图上直接生效）
-        this.rtShadowFill = 0;
-    }
-
-    public int rtShadowMode() {
-        return rtShadowMode;
-    }
-
-    /** 光追阴影 Pass 本帧确认派发（着色端下一帧按该系数混合） */
-    public void markRtShadowApplied(int percent) {
-        this.rtShadowFill = Math.max(0, Math.min(100, percent));
-    }
-
-    /** 光追阴影 Pass 本帧未派发（无主光 / TLAS 空 / 管线缺失）：着色端回落 CSM */
-    public void markRtShadowSkipped() {
-        this.rtShadowFill = 0;
-    }
-
-    /** 光追反射 Pass 本帧确认派发 */
-    public void markRtReflectApplied(int percent) {
-        this.rtReflectFill = Math.max(0, Math.min(100, percent));
-    }
-
-    /** 光追反射 Pass 本帧未派发：不叠环境镜面 */
-    public void markRtReflectSkipped() {
-        this.rtReflectFill = 0;
-    }
-
     private Texture createGbufferTexture(Format format) {
         return device.createTexture(new TextureDesc(TextureType.TYPE_2D, format,
                 depthWidth, depthHeight, 1, 1, 1, SampleCount.COUNT_1,
@@ -1837,10 +1762,10 @@ public final class RenderingSystem implements AutoCloseable {
                 .putFloat(CONTACT_SHADOW_MAX_DISTANCE)
                 .putFloat(contact)
                 .putFloat(CONTACT_SHADOW_STEPS);
-        // rtParams（@672，P4-06 B5）：x = 混合系数（0 关 / 1 全替换，中间值两路混合）/ y = 最大求交距离 /
-        // z,w = 全 backbuffer 尺寸（着色端把 gl_FragCoord 归一到与半分辨率图一致的全屏 uv）
-        // x 用 rtShadowFill（上一帧派发确认），不是用户档位：TLAS 空时图里是初始值，按档位采样会全黑
-        lightingPack.putFloat(rtShadowFill / 100.0f)
+        // rtParams（@672，消费契约槽保留）：RTShadowPass 已于 2026-11-30 删除，主光阴影回归
+        // CSM+PCSS——x 恒 0（着色端不采 binding12）；y/z/w 维持原布局（tMax + backbuffer 尺寸），
+        // 零 UBO 偏移改动
+        lightingPack.putFloat(0.0f)
                 .putFloat(RT_SHADOW_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));
@@ -1851,10 +1776,10 @@ public final class RenderingSystem implements AutoCloseable {
                 .putFloat(RTGI_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));;
-        // reflectParams（@704，P4-06 B9）：x = 反射强度系数（0 关 / 1 全量）/ y = tMax /
-        // z,w = 全 backbuffer 尺寸（同 rtParams 口径，按 gl_FragCoord 1:1 采半分辨率图）
-        // x 用 rtReflectFill（上一帧派发确认）：Pass 未派发时图是初始值，按档位叠镜面会黑白块
-        lightingPack.putFloat(RT_REFLECT_OFF ? 0.0f : rtReflectFill / 100.0f)
+        // reflectParams（@704，消费契约槽保留）：RTReflectPass 已于 2026-11-30 删除，环境镜面
+        // 待 Lumen U4 命中采样 FinalLightingAtlas 回填——x 恒 0（着色端不采 binding15）；
+        // y/z/w 维持原布局（tMax + backbuffer 尺寸）
+        lightingPack.putFloat(0.0f)
                 .putFloat(RT_REFLECT_MAX_DISTANCE)
                 .putFloat((float) Math.max(1, depthWidth))
                 .putFloat((float) Math.max(1, depthHeight));
@@ -2110,7 +2035,7 @@ public final class RenderingSystem implements AutoCloseable {
                 // atlas，不同采样器——无 compare 才能读到真实深度）
                 new DescriptorSetLayoutDesc.Binding(11, DescriptorType.COMBINED_IMAGE_SAMPLER, 1,
                         ShaderStage.FRAGMENT),
-                // binding12 = 光追阴影可见性图（P4-06 B5；半分辨率 R8，rtParams.x=0 时不采样）
+                // binding12 = 光追阴影图退役占位（RTShadowPass 2026-11-30 删除；rtParams.x=0 不采样）
                 new DescriptorSetLayoutDesc.Binding(12, DescriptorType.COMBINED_IMAGE_SAMPLER, 1,
                         ShaderStage.FRAGMENT),
                 // binding13 = 光追 GI 辐照度图（P4-06 B7；半分辨率 RGBA16F，rtgiParams.x=0 时不采样）
@@ -2119,7 +2044,7 @@ public final class RenderingSystem implements AutoCloseable {
                 // binding14 = G-Buffer 材质附件（REND-03 PBR；r=roughness、g=metallic）
                 new DescriptorSetLayoutDesc.Binding(14, DescriptorType.COMBINED_IMAGE_SAMPLER, 1,
                         ShaderStage.FRAGMENT),
-                // binding15 = 光追镜面反射图（P4-06 B9；半分辨率 RGBA16F，reflectParams.x=0 时不采样）
+                // binding15 = 光追反射图退役占位（RTReflectPass 2026-11-30 删除；reflectParams.x=0 不采样）
                 new DescriptorSetLayoutDesc.Binding(15, DescriptorType.COMBINED_IMAGE_SAMPLER, 1,
                         ShaderStage.FRAGMENT)));
     }
@@ -2192,7 +2117,7 @@ public final class RenderingSystem implements AutoCloseable {
                 DescriptorUpdate.sampledTexture(13, rtgiFor(vl.cameraName), rtgiSampler),
                 DescriptorUpdate.sampledTexture(14, gbufferMaterialFor(vl.cameraName),
                         gbufferSampler),
-                // binding15 = 光追反射图（P4-06 B9；reflectParams.x=0 时不采样）
+                // binding15 = 光追反射图退役占位（reflectParams.x=0 不采样）
                 DescriptorUpdate.sampledTexture(15, rtreflectFor(vl.cameraName),
                         rtreflectSampler)});
     }

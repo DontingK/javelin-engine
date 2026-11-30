@@ -17,13 +17,11 @@ import cn.donting.javelin.core.render.FrameLoop;
 import cn.donting.javelin.core.render.RenderView;
 import cn.donting.javelin.core.render.RenderingSystem;
 import cn.donting.javelin.core.render.material.LightingModel;
-import cn.donting.javelin.core.render.rt.RTDenoiser;
-import cn.donting.javelin.core.render.rt.RTReflectPass;
-import cn.donting.javelin.core.render.rt.RTShadowPass;
 import cn.donting.javelin.core.render.lumen.CardCapturePass;
 import cn.donting.javelin.core.render.lumen.LumenSurfaceCache;
 import cn.donting.javelin.core.render.lumen.SurfaceAtlas;
 import cn.donting.javelin.core.render.lumen.SurfacePageAllocator;
+import cn.donting.javelin.core.render.rt.RTDenoiser;
 import cn.donting.javelin.core.render.material.DefaultMaterial;
 import cn.donting.javelin.core.render.pipeline.DefaultHybridRenderPipeline;
 import cn.donting.javelin.core.render.pipeline.ForwardRenderPipeline;
@@ -106,11 +104,7 @@ public class JavelinEngine {
     protected RenderPipeline renderPipeline;
     /** 后处理节点装配（组合根，createRenderPipeline 建；管线只承载链与展开） */
     private PostProcessSetup postProcessSetup;
-    /** 光追阴影可见性图 Pass（P4-06 B5；仅 ray query 设备进图） */
-    private RTShadowPass rtShadowPass;
-    /** 光追镜面反射 Pass（P4-06 B9；仅 ray query + 混合管线进图） */
-    private RTReflectPass rtReflectPass;
-    /** 光追降噪共享执行器（P4-06 B8；阴影与反射 Pass 共用，shutdown 显式释放） */
+    /** 光追降噪共享执行器（P4-06 B8；RT 阴影/反射 Pass 已退役删除，留待 Lumen U5 探针时域复用） */
     private RTDenoiser rtDenoiser;
     /** Lumen Surface Cache 装载调度器（Engine_Lumen_Plan U2；shutdown 显式释放） */
     private LumenSurfaceCache lumenCache;
@@ -596,22 +590,12 @@ public class JavelinEngine {
         postProcessSetup = new PostProcessSetup(device(), getAssetManager());
         // 阴影参数（Engine_Shadow_Quality_Design §3.2）：渲染系统持 live 实例，每帧打包进 UBO
         renderingSystem.setShadowSettings(setting.getGraphSettings().getShadowSettings());
-        // 光追阴影（B5）：GBuffer 之后、Lighting 之前——读世界位置/法线产半分辨率可见性图，
-        // 材质 shader 只采样不参与求交。仅混合管线（有 G-Buffer）+ ray query 设备启用；
-        // Forward 档没有 G-Buffer，若误开会让着色端采到未渲染的图（画面全黑阴影）。
-        //
-        // 档位不在这里置默认：光追是**场景显式开关**，归 Environment 组件的三项（rtShadow /
-        // rtgi / rtReflection），由 SceneRenderBridge 值变下传。组合根只负责挂 Pass。
+        // 光追阴影（B5）/ 镜面反射（B9）已于 2026-11-30 整体退役删除：两 Pass 效果与 CSM+PCSS
+        // 不成正比，主力方案转 Lumen（反射归 U4 命中采样 FinalLightingAtlas）。主光阴影回到
+        // CSM+PCSS，环境镜面在 U4 之前无供给（reflectParams.x 恒 0，见 RenderingSystem 打包）。
+        // 降噪执行器保留（U5 像素级时域复用；着色器 core/rt/rtdenoise.compute 未删）。
         if (profile != PipelineProfile.FORWARD && device().rayQueryEnabled()) {
-            // 光追降噪（B8）：阴影/反射共用的时域累积 + ATrous 执行器（着色器
-            // core/rt/rtdenoise.compute；两 Pass 同一实例，close 统一释放）
             rtDenoiser = new RTDenoiser(device(), renderingSystem, assetManager);
-            rtShadowPass = new RTShadowPass(device(), renderingSystem, assetManager, rtDenoiser);
-            pipeline.addPass(rtShadowPass, GBufferPass.SHADER_PASS_NAME);
-            // 光追镜面反射（B9）：同一锚点。唯一需要相机世界位置的 RT Pass（反射方向依赖眼睛位置），
-            // 也唯一读 G-Buffer 材质通道（roughness 决定 lobe 宽度）
-            rtReflectPass = new RTReflectPass(device(), renderingSystem, assetManager, rtDenoiser);
-            pipeline.addPass(rtReflectPass, GBufferPass.SHADER_PASS_NAME);
         }
         // Lumen Surface Cache（U2，Engine_Lumen_Plan §9.4）：仅混合管线挂——捕获读主视口
         // RenderList（含 GBuffer 桶语义），FORWARD 档无 G-Buffer 消费方、挂了也无下游。

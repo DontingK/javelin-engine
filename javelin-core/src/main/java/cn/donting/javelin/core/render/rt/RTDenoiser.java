@@ -23,8 +23,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 光追降噪共享执行器（P4-06 B8）：{@link RTShadowPass} / {@link RTReflectPass} 共用的
- * 时域累积 + ATrous 链段（着色器 {@code core/rt/rtdenoise.compute}，push mode 分派）。
+ * 光追降噪共享执行器（P4-06 B8）：时域累积 + ATrous 链段（着色器
+ * {@code core/rt/rtdenoise.compute}，push mode 分派）。原消费者 RTShadowPass / RTReflectPass
+ * 已于 2026-11-30 退役删除，本类随之闲置——保留给 Lumen U5「像素级时域」复用（探针收集的
+ * 重投影/钳制基建与此同构），着色器 {@code rtdenoise.compute} 一并保留。
  *
  * <p>链形态（每视口）：raw → temporal（重投影累积，写新历史）→ atrous 步长 1（历史 →
  * scratch）→ atrous 步长 2（scratch → 最终图）。历史 ping-pong 两代由

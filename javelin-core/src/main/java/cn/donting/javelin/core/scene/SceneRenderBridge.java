@@ -80,9 +80,7 @@ public final class SceneRenderBridge {
      * <p>必须做值门控：{@code RenderingSystem.setRtXxxMode} 会顺手作废「上一帧 Pass 派发确认」
      * （fill=0），每帧无脑调会让光追永远确认不上、档位等于恒 0。</p>
      */
-    private int lastRtShadow = -1;
     private int lastRtgi = -1;
-    private int lastRtReflect = -1;
     /** Lumen 装载调度器（U2；null = 未接（FORWARD 档/测试直灌），MeshRenderer 段跳过喂数） */
     private LumenSurfaceCache lumenCache;
     /** 已喂 mesh 的 guid → 材质指纹（markDirty 判据：任一子网格材质色/贴图版本变化即脏） */
@@ -128,7 +126,8 @@ public final class SceneRenderBridge {
             rs.setAmbient(null, 0.0f);
         }
 
-        // GI 天光推送：反射链仍在消费（RTReflectPass 的天光项），每帧推送、不做身份门控。
+        // GI 天光推送：RTReflectPass 已于 2026-11-30 退役（原唯一消费者），当前无消费方——
+        // 仍按档位推送，作 Lumen U4（反射命中采样 / 天光回退）的现成入口，不做身份门控。
         // 像素域 RTGI 已退役（2026-11-29），「GI 计算的天光源」一职随 UE 供给链恢复。
         if (ambientMode == AmbientMode.RTGI) {
             AmbientSetting giSky = environment.getGiSkySetting();
@@ -137,16 +136,10 @@ public final class SceneRenderBridge {
             rs.setGiSky(null, 0.0f);
         }
 
-        // 光追三档（P4-06）：归场景 Environment 所有，检查器里就地改、值变才下传。
-        // 无环境组件 / 未激活 = 全关（与三期基线一致）。注意 setter 会作废上一帧的派发确认，
-        // 所以这里必须门控，不能每帧无脑调。
-        Environment rtEnv = environment != null && environment.isActiveAndEnabled() ? environment : null;
-        int rtShadow = rtEnv == null ? 0 : rtEnv.getRtShadowPercent();
-        if (rtShadow != lastRtShadow) {
-            lastRtShadow = rtShadow;
-            rs.setRtShadowMode(rtShadow);
-            LOGGER.info("光追阴影档推送: {}%（0 = 纯 CSM，100 = 全替换）", rtShadow);
-        }
+        // 光追阴影 / 镜面反射两档（P4-06 B5/B9）已于 2026-11-30 整体退役：两 Pass 与
+        // Environment 的 rtShadowPercent / rtReflectionPercent 字段一并删除——主光阴影回归
+        // CSM+PCSS（rtParams.x 打包恒 0），环境镜面待 Lumen U4 命中采样 FinalLightingAtlas 回填。
+        // 这里不再下传任何档位；保留段位只为说明档位语义已移除。
         // 光追 GI 档（退役期，2026-11-29 随 Lumen 重构清场）：像素域 RTGI Pass 已删，
         // RTGI 档 = 间接光全由 GI 供给——供给链（Mesh Cards → Surface Cache）落成前
         // 无来源、画面间接光为黑。这里显性 warn 让用户看见（红线 15），不静默兜底成
@@ -160,12 +153,6 @@ public final class SceneRenderBridge {
                 LOGGER.warn("光追 GI 已随 Lumen 重构退役（2026-11-29）：RTGI 档下间接光无供给（画面间接光为黑），"
                         + "待 UE 形态供给链（Mesh Cards → Surface Cache）落成恢复；期间请用 CONSTANT 档");
             }
-        }
-        int rtReflect = rtEnv == null ? 0 : rtEnv.getRtReflectionPercent();
-        if (rtReflect != lastRtReflect) {
-            lastRtReflect = rtReflect;
-            rs.setRtReflectMode(rtReflect);
-            LOGGER.info("光追反射档推送: {}%（0 = 无环境镜面，100 = 全量）", rtReflect);
         }
 
         List<Camera> sceneCameras = scene.getCameras();
@@ -430,9 +417,7 @@ public final class SceneRenderBridge {
         usedNames.clear();
         lastSkybox = null;
         // 光追档复位为「未推送」，让下一个场景的首帧重新下传（否则沿用上个场景的档位）
-        lastRtShadow = -1;
         lastRtgi = -1;
-        lastRtReflect = -1;
         rs.setSkybox((CubemapImage) null);
         // Lumen 喂数复位：指纹清空（切场景后 sync 首帧重新 addMesh）
         lumenMaterialFingerprint.clear();

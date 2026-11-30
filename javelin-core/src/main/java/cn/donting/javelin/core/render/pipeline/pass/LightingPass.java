@@ -149,16 +149,14 @@ public class LightingPass implements RenderPass {
             // 否则与 GBuffer 的写之间没有屏障/布局转换，采到脏值
             pass.addTextureRead(rs.gbufferMaterialFor(view.name()));
             pass.addTextureRead(rs.shadowMapFor(view.name()));
-            // 光追阴影图（P4-06 B5）：RTShadowPass 写 → Lighting 读，建跨 Pass 依赖。
-            // 恒声明、不按 mode 门控：图是惰性创建的（createTexture 无 UploadData，布局停
-            // UNDEFINED），mode=0 时若这里不声明就再没人转换，而 set1 描述符已按
-            // SHADER_READ_ONLY 写好 → 着色器分支静态判访问即撞 09600（Pitfalls #37 同型）
+            // 光追阴影图退役占位（RTShadowPass 2026-11-30 删除）：恒声明维持布局转换（09600 口径），
+            // 着色端按 rtParams.x=0 不采
             pass.addTextureRead(rs.rtShadowFor(view.name()));
             // 光追 GI 辐照度图（binding13 消费契约占位）：像素域 RTGI 退役（2026-11-29），
             // UE 供给链落成前无生产者——恒声明维持布局转换（同上 09600 口径），着色端按
             // rtgiParams.x=0 不采样
             pass.addTextureRead(rs.rtgiFor(view.name()));
-            // 光追镜面反射图（P4-06 B9）：RTReflectPass 写 → Lighting 读（环境镜面消费）；同上恒声明
+            // 光追反射图退役占位（RTReflectPass 2026-11-30 删除）：同上恒声明，等 Lumen U4 回填
             pass.addTextureRead(rs.rtreflectFor(view.name()));
             // set1 storage 读声明（本视口 cluster 套件：着色逐像素查询）
             for (Buffer b : rs.viewStorages(view.name())) {
