@@ -359,12 +359,6 @@ public final class RenderingSystem implements AutoCloseable {
     private final Map<String, Texture> rtgiTextures = new HashMap<>();
     // 每视口光追镜面反射图（P4-06 B9；RGBA16F 半分辨率，mode=0 时只占位不被采样）
     private final Map<String, Texture> rtreflectTextures = new HashMap<>();
-    // 每视口光追降噪历史图（P4-06 B8；RGBA16F 半分辨率 ping-pong，key = cameraName#用途序：gi/reflect × 0/1）
-    private final Map<String, Texture> rtDenoiseHistTextures = new HashMap<>();
-    /** 降噪历史 ping-pong 反查缓存（纹理 identityHashCode → 另一代；resize 换代即失效重建） */
-    private final Map<String, Texture> rtDenoiseHistOtherIndex = new HashMap<>();
-    // 每视口光追降噪 ATrous 中转图（P4-06 B8；RGBA16F 半分辨率，key = cameraName#用途）
-    private final Map<String, Texture> rtDenoiseScratchTextures = new HashMap<>();
     // 每视口 HDR 场景颜色（后处理链非空时，Engine_PostProcess_Design §3.3；惰性创建）
     private final Map<String, Texture> lightingRtTextures = new HashMap<>();
     // 每视口后处理中间 RT（链内非首尾节点输出，§3.4；key = cameraName#节点序）
@@ -879,98 +873,6 @@ public final class RenderingSystem implements AutoCloseable {
     /** 光追反射采样器（set1 binding15 占位；LINEAR + CLAMP） */
     public Sampler rtreflectSampler() {
         return rtreflectSampler;
-    }
-
-    // ═══ 光追降噪（P4-06 B8，RTDenoiser 消费）═══
-
-    /**
-     * 每视口光追降噪历史图（半分辨率 RGBA16F，ping-pong 两代；rgb = 累积色，a = 累积年龄）。
-     * 与 {@link #rtgiFor} 同模式（惰性创建、随交换链 resize 换绑）；GI 与反射共用一族
-     * （各自独立子键，互不串代）。
-     *
-     * @param index ping-pong 代（0/1）
-     */
-    public Texture rtDenoiseHistFor(String cameraName, String usage, int index) {
-        return rtDenoiseHistTextures.computeIfAbsent(
-                cameraName + "#" + usage + index, n -> device.createTexture(
-                        TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
-                                Math.max(1, depthWidth / 2), Math.max(1, depthHeight / 2),
-                                Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
-    }
-
-    /**
-     * 降噪历史另一代（ping-pong 反查：拿本代找另一代）。另一半无人显式申请过时**惰性补建**
-     * （2026-11-28 修：此前只查不建，slot 0 被申请、slot 1 永不存在 → 反查恒 null →
-     * 降噪链自首帧起静默退化 raw 直出，temporal/atrous 从未进图）。
-     */
-    public Texture rtDenoiseHistOtherFor(Texture generation) {
-        String id = Integer.toString(System.identityHashCode(generation));
-        Texture direct = rtDenoiseHistOtherIndex.get(id);
-        if (direct != null) {
-            return direct;
-        }
-        for (Map.Entry<String, Texture> e : rtDenoiseHistTextures.entrySet()) {
-            if (e.getValue() == generation) {
-                String key = e.getKey();
-                int slot = key.charAt(key.length() - 1) - '0';
-                Texture other = rtDenoiseHistTextures.computeIfAbsent(
-                        key.substring(0, key.length() - 1) + (1 - slot),
-                        n -> device.createTexture(TextureDesc.texture2D(
-                                Format.R16G16B16A16_SFLOAT,
-                                Math.max(1, depthWidth / 2), Math.max(1, depthHeight / 2),
-                                Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
-                rtDenoiseHistOtherIndex.put(id, other);
-                return other;
-            }
-        }
-        return null;
-    }
-
-    /** 每视口光追降噪 ATrous 中转图（半分辨率 RGBA16F；步长 1 迭代的写出口） */
-    public Texture rtDenoiseScratchFor(String cameraName, String usage) {
-        return rtDenoiseScratchTextures.computeIfAbsent(cameraName + "#" + usage,
-                n -> device.createTexture(TextureDesc.texture2D(Format.R16G16B16A16_SFLOAT,
-                        Math.max(1, depthWidth / 2), Math.max(1, depthHeight / 2),
-                        Set.of(TextureUsage.STORAGE, TextureUsage.SAMPLED)), null));
-    }
-
-    /**
-     * 上帧<b>未抖动</b> viewProj（P4-06 B8：降噪 temporal 段重投影——本帧世界位置投回
-     * 上帧屏幕找历史）。RT raw 图（阴影可见性/GI）由 G-Buffer 几何算出、与 TAA 抖动
-     * 无关；用抖动后矩阵会让重投影 uv 随 Halton 相位每帧摆动，disjoint 判据在掠射面
-     * 上间歇误判、年龄反复清零——输出在累积值与 raw 间跳动（2026-11-28 阴影边跳动
-     * 实锤）。相机未收集过返回 null。
-     */
-    public org.joml.Matrix4f rtPrevViewProjFor(String cameraName) {
-        TaaHistory history = taaHistories.get(cameraName);
-        return history == null ? null : new org.joml.Matrix4f(history.prevRawViewProj);
-    }
-
-    /** 本视口相机本帧是否在移动（P4-06 B8：移动帧历史判无效；口径与 TAA 同源） */
-    public boolean rtCameraMoved(String cameraName) {
-        TaaHistory history = taaHistories.get(cameraName);
-        return history == null || history.cameraMoved;
-    }
-
-    /** 本视口上一帧帧号（P4-06 B8：断帧即历史失效；未收集过返回 {@code Long.MIN_VALUE}） */
-    public long rtPrevFrameFor(String cameraName) {
-        TaaHistory history = taaHistories.get(cameraName);
-        return history == null ? Long.MIN_VALUE : history.prevFrame;
-    }
-
-    /**
-     * 上帧 TAA 抖动偏移（像素，P4-06 B8 六修）：RT 降噪 temporal 的重投影补偿量。
-     *
-     * <p>G-Buffer 的 worldPos 取自抖动后的采样点，直接重投影得到的是「上帧抖动后」的
-     * 屏幕位置；减掉本偏移才落回上帧历史纹素的网格。不补偿会让静止帧的重投影点随
-     * Halton 相位逐帧摆动，NEAREST 取到累积年龄不同的邻纹素，输出呈结构化斑块。</p>
-     *
-     * @return {@code (x, y)} 像素偏移；未收集过该相机返回 {@code (0, 0)}
-     */
-    public void rtPrevJitterFor(String cameraName, float[] out) {
-        TaaHistory history = taaHistories.get(cameraName);
-        out[0] = history == null ? 0.0f : history.prevAppliedJitter[0];
-        out[1] = history == null ? 0.0f : history.prevAppliedJitter[1];
     }
 
     /**
@@ -2234,8 +2136,6 @@ public final class RenderingSystem implements AutoCloseable {
         // 位姿判定先行：移动帧不抖动（thinTAA: disableOnCameraMove —— 移动中抖动只会被直出放大）
         boolean moved = isTaaCameraMoved(history, raw);
         history.cameraMoved = moved;
-        // RT 降噪重投影基准滚代（未抖动；RT raw 图由几何算出、与抖动无关，见 rtPrevViewProjFor）
-        history.prevRawViewProj.set(history.curRawViewProj);
         history.curRawViewProj.set(raw);
         // 本视口抗锯齿生效参数快照（TaaPass / SharpenPass 在 buildGraph 期按视口读）
         history.taaEnabled = cam.taaEnabled();
@@ -2248,10 +2148,6 @@ public final class RenderingSystem implements AutoCloseable {
                 ? 0.0f
                 : Math.max(0.25f, 2.5f - 2.0f * cam.speedRejection());
         Matrix4f effective = raw;
-        // 抖动滚代：本帧开算前把 appliedJitter 推入 prev（RT 降噪 temporal 重投影要按
-        // 上帧抖动量把落点减回去——wp 取自抖动后 G-Buffer，不减会让重投影点逐帧摆动）
-        history.prevAppliedJitter[0] = history.appliedJitter[0];
-        history.prevAppliedJitter[1] = history.appliedJitter[1];
         // 抖动按相机：本视口启用 TAA 且未移动才抖（相机关闭时整幅不抖，链路照常直出）
         if (taaJitterEnabled && history.taaEnabled && !moved) {
             taaJitterPixels(frameIndex, TAA_JITTER_SCALE, jitterPixel);
@@ -2349,9 +2245,6 @@ public final class RenderingSystem implements AutoCloseable {
             disposeAll(rtShadowTextures);
             disposeAll(rtgiTextures);
             disposeAll(rtreflectTextures);
-            disposeAll(rtDenoiseHistTextures);
-            rtDenoiseHistOtherIndex.clear();
-            disposeAll(rtDenoiseScratchTextures);
             disposeAll(lightingRtTextures);
             disposeAll(postRtTextures);
             disposeAll(bloomRtTextures);
@@ -2521,9 +2414,6 @@ public final class RenderingSystem implements AutoCloseable {
         disposeAll(rtShadowTextures);
         disposeAll(rtgiTextures);
         disposeAll(rtreflectTextures);
-        disposeAll(rtDenoiseHistTextures);
-        rtDenoiseHistOtherIndex.clear();
-        disposeAll(rtDenoiseScratchTextures);
         disposeAll(lightingRtTextures);
         disposeAll(postRtTextures);
         disposeAll(bloomRtTextures);
@@ -2624,8 +2514,6 @@ public final class RenderingSystem implements AutoCloseable {
         final Matrix4f curJitteredViewProj = new Matrix4f();
         /** 未抖动 viewProj（上帧滚入前是本帧）——相机位姿判据（thinTAA: 移动即丢历史、停抖） */
         final Matrix4f curRawViewProj = new Matrix4f();
-        /** 未抖动 viewProj（上一帧，curRawViewProj 滚代）——RT 降噪 temporal 重投影基准（{@link #rtPrevViewProjFor}） */
-        final Matrix4f prevRawViewProj = new Matrix4f();
         /** 本帧相机是否在移动（块混合 = 直出当前帧） */
         boolean cameraMoved = true;
         /** 上一帧本视口的帧号（可用判据 = frameIndex - 1） */
@@ -2638,8 +2526,6 @@ public final class RenderingSystem implements AutoCloseable {
         boolean prevTaaEnabled;
         /** 本帧实际施加的抖动像素偏移（启用且未移动才非 0；copy 去抖按它平移） */
         final float[] appliedJitter = new float[2];
-        /** 上一帧实际施加的抖动像素偏移（{@link #rtPrevJitterFor}：RT 降噪重投影补偿） */
-        final float[] prevAppliedJitter = new float[2];
         /** 本帧生效的抗锯齿参数快照（相机设置） */
         float sharpenStrength;
         float historySharpening = 1.0f;

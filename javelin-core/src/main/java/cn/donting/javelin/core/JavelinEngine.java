@@ -21,7 +21,6 @@ import cn.donting.javelin.core.render.lumen.CardCapturePass;
 import cn.donting.javelin.core.render.lumen.LumenSurfaceCache;
 import cn.donting.javelin.core.render.lumen.SurfaceAtlas;
 import cn.donting.javelin.core.render.lumen.SurfacePageAllocator;
-import cn.donting.javelin.core.render.rt.RTDenoiser;
 import cn.donting.javelin.core.render.material.DefaultMaterial;
 import cn.donting.javelin.core.render.pipeline.DefaultHybridRenderPipeline;
 import cn.donting.javelin.core.render.pipeline.ForwardRenderPipeline;
@@ -104,8 +103,6 @@ public class JavelinEngine {
     protected RenderPipeline renderPipeline;
     /** 后处理节点装配（组合根，createRenderPipeline 建；管线只承载链与展开） */
     private PostProcessSetup postProcessSetup;
-    /** 光追降噪共享执行器（P4-06 B8；RT 阴影/反射 Pass 已退役删除，留待 Lumen U5 探针时域复用） */
-    private RTDenoiser rtDenoiser;
     /** Lumen Surface Cache 装载调度器（Engine_Lumen_Plan U2；shutdown 显式释放） */
     private LumenSurfaceCache lumenCache;
     /** Lumen 物理 atlas 四层 + copy 执行器（U2 P-J 第二步；shutdown 显式释放） */
@@ -465,10 +462,6 @@ public class JavelinEngine {
         if (renderingSystem != null) {
             renderingSystem.close();
         }
-        if (rtDenoiser != null) {
-            rtDenoiser.close();   // waitIdle 之后（frameLoop.close 已做）：降噪管线与段描述符集
-            rtDenoiser = null;
-        }
         if (lumenCapturePass != null) {
             lumenCapturePass.close();   // 捕获 PSO/albedo 集/捕获图
             lumenCapturePass = null;
@@ -593,10 +586,7 @@ public class JavelinEngine {
         // 光追阴影（B5）/ 镜面反射（B9）已于 2026-11-30 整体退役删除：两 Pass 效果与 CSM+PCSS
         // 不成正比，主力方案转 Lumen（反射归 U4 命中采样 FinalLightingAtlas）。主光阴影回到
         // CSM+PCSS，环境镜面在 U4 之前无供给（reflectParams.x 恒 0，见 RenderingSystem 打包）。
-        // 降噪执行器保留（U5 像素级时域复用；着色器 core/rt/rtdenoise.compute 未删）。
-        if (profile != PipelineProfile.FORWARD && device().rayQueryEnabled()) {
-            rtDenoiser = new RTDenoiser(device(), renderingSystem, assetManager);
-        }
+        // RTDenoiser 与 rtdenoise.compute 同批删除（U5 像素级时域届时按 UE 源码取证重写）。
         // Lumen Surface Cache（U2，Engine_Lumen_Plan §9.4）：仅混合管线挂——捕获读主视口
         // RenderList（含 GBuffer 桶语义），FORWARD 档无 G-Buffer 消费方、挂了也无下游。
         // 调度器 2048² atlas（16×16 页阵）、距离桶暂恒 0（demo 规模无淘汰压力，真值化归 U3）

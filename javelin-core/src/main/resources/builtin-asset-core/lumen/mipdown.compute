@@ -3,7 +3,7 @@
 // 形态：单级单 dispatch——调用方（MipDownsampler）逐级建 per-mip 视图（baseMipLevel 各取
 // 一级），本级：binding0 = 上一级采样视图（LINEAR 采样）、binding1 = 本级 storage 视图。
 // 全链在 RenderGraph compute Pass 内逐级追加，级间屏障由图执行器按「storage 写 → 采样读」
-// 声明自动插入（同 rtdenoise 链口径）。
+// 声明自动插入（原 rtdenoise 链同款口径，该链已于 2026-11-30 删除）。
 //
 // 滤波：13-tap 三角核（Jimenez MXAO 式）——中心 4 权 + 一环 8 权 ×0.5 + 二环十字 4 权 ×0.25，
 // 归一化后即 [1 2 1]⊗[1 2 1] 的近似。相比 box 4 tap，HDR 高亮（emissive）下离群值权重

@@ -1,5 +1,6 @@
 # Lumen-lite（世界空间材质缓存 RTGI）推进计划
 
+> 版本：v0.18（2026-11-30，**B8 降噪链退役删除——`RTDenoiser`/`rtdenoise.compute`+meta、`RenderingSystem` 降噪纹理族（`rtDenoiseHistFor`/`rtDenoiseHistOtherFor`/`rtDenoiseScratchFor`）与 RT 重投影基建（`rtPrevViewProjFor`/`rtCameraMoved`/`rtPrevFrameFor`/`rtPrevJitterFor`、`TaaHistory.prevRawViewProj`/`prevAppliedJitter` 两字段）全删**：用户复核 v2.2「留 U5 复用」口径后拍板删除——零消费闲置件（RTGI/B5/B9 三链全删后无 Pass 用它），且 2026-11-30 算法口径拍板（默认从 UE 源码取证照抄、不自创）下 U5 像素级时域届时对 UE 源码取证重写、非原样复用（UE 探针时域默认关、像素级时域归 FinalGather 自身实现）；TAA 本体字段（`appliedJitter`/`curRawViewProj`/`prevJitteredViewProj` 等）不动。U5 落地时重投影/jitter 基建按需重建（git 历史可取回）。
 > 版本：v0.17（2026-11-30，**U2 捕获实机验收通过 ✅ + 随验五连修（排障实录）**）：
 > **验收判据执行**（原判据「atlas 直显 + RenderDoc 查四层附件」替代路线）：①捕获链日志（首帧回调 条目=9、四层 MRT+D32 绑定 RenderDoc 实核）；②槽表 SSBO Buffer Viewer 读数（src 128 步进 / dst 页内 (0,0) / w,h=4,4·8,8——**发现 card 实际分辨率 4~8 texel**，直显判据从 128² 块改为小色片）；③copy dispatch 三 binding 全实（uSrc/uDst/slotTable=Buffer 512×32B）；④atlas depth 层（Copy3 uDst）写入区实核：近命中 0.0024/0.0020 + 远值 1.00 两态齐全、位置对槽表；⑤VVL `--debug=true` 零 ERROR。**画面黑=预期**（RTGI 清场期间接光黑 + 无激活方向光，见 v0.13 清场策略），非回归。
 > **随验五连修（排障实录，坑见 Pitfalls 交叉引用）**：⑴**push 布局三方不一致**（首报 BufferOverflow@packPush）：GLSL 块 std430 实编 240B（vec3 cardMin 触发 16B 对齐 @176），Java 侧常量 224/顺序打包 232 全错——**取证法 = glslc+spirv-dis 反查 OpMemberDecorate Offset**，修 = `CAPTURE_PUSH_SIZE=240` + packPush 按实际偏移填垫；⑵**axisScale 语义反**：fs 按倒数乘用（×axisScale.z 归一）、CPU 存原值——改存倒数；⑶**lumencopy.compute 槽协议碎**（重写）：每槽读 1 vec4（CPU 写 2）、s.zw 双语义、组映射可负坐标、rgba8 限定符只配 albedo 层——重写为 WorkGroupID.y=槽序/x=槽内组序（8×8 texel/组行优先编码）+ unknown 格式 writeless image2D 一 kernel 写四层（glslc 验 OpTypeImage Unknown）；⑷**res>128 炸装载**：MeshCardBuilder 上限 512 vs 分配器 PAGE_SIZE=128 直接抛 IAE——addMesh 加门整 mesh 走 hit lighting 回退 + warn；⑸**捕获图缺 SAMPLED usage**（VVL 00337/01211 双报实锤、RenderDoc uSrc/uDst 全红 undefined 之谜的根因）：copy 链 setFor 采样绑定 vs 捕获图仅 COLOR_ATTACHMENT——colorDesc 补 SAMPLED。另：内置三件落码时**漏伴生 .meta**（无 meta 不入 builtin-asset.index、静默排除）已补齐。**留观**：fs cardMin 深度基准取世界 AABB min 角非 OBB 近面，旋转/非均匀缩放归一区间可能偏——U3 消费侧精修；atlas albedo/emissive 12 级 mip 全 mip 默认视图当 storage image 绑（本轮 VVL 未报）——报则改绑 mip0 子区间视图（storageTextureView 通路已有）。
@@ -112,7 +113,7 @@
 
 ### 3.4 与反射 Pass 的关系（同源受益）
 
-> **2026-11-30 口径变更**：`RTReflectPass` / `rtreflect.compute` 已随 P4-06 B9 整体退役删除（与 CSM+PCSS 相比效果不成正比，用户拍板「先删除，等 Lumen 重构；Lumen 本来就在重构 GI」）。本节及 §9.4 U4 的「反射同源」不再是"切换现有反射 Pass 的材质查询"，而是 **U4 重建反射**：几何射线/半分辨率/粗糙度 lobe 抖动/`RTDenoiser` 时域骨架按本节设计重搭，命中着色直接采样 `FinalLightingAtlas`。`reflectParams`@704 槽与 set1 binding15 声明保留（x 恒 0），作为重建的现成入口。
+> **2026-11-30 口径变更**：`RTReflectPass` / `rtreflect.compute` 已随 P4-06 B9 整体退役删除（与 CSM+PCSS 相比效果不成正比，用户拍板「先删除，等 Lumen 重构；Lumen 本来就在重构 GI」）。本节及 §9.4 U4 的「反射同源」不再是"切换现有反射 Pass 的材质查询"，而是 **U4 重建反射**：几何射线/半分辨率/粗糙度 lobe 抖动/时域降噪骨架按本节设计重搭（原 `RTDenoiser` 已于 2026-11-30 删除，U5 时域届时对 UE 源码取证重写，见档头 v0.18），命中着色直接采样 `FinalLightingAtlas`。`reflectParams`@704 槽与 set1 binding15 声明保留（x 恒 0），作为重建的现成入口。
 
 `RTReflectPass` 命中点着色同换查表：屏外命中（反射射线打到屏外物体）不再偏灰。L1 阶段反射仍走屏幕反查还是同步切换——**拍板点 P4**：建议 L1 只换 GI，L2 阶段反射随顶点插值一起切（反射对法线精度更敏感，等插值法线就位观感才完整）。
 
@@ -356,4 +357,4 @@ UE 本身就有 **Hit Lighting 档**（硬件光追命中后现场取材质、�
 - **U3 天光 miss 回退**：首版 miss 落 `giSkySetting` 常量（无方向性；UE 用 SkyLight SH 我们先不做）——SH9 归 REND-23-A 独立批不并入。
 - **U3 离屏阴影预算**：card texel 阴影 = 对 tile 灯逐 texel 打阴影射线（HWRT），压成本靠 UE 同款 tile-灯一致位图降采样（上轮全同可见 → 本轮 2×2 quad 追 1 线）；成本账 U3 展开时实测填。
 - **dbg 直显族**：card 直显（U1）/捕获 atlas 直显（U2）/FinalLighting 直显（U3）归 `Engine_DebugTools_Plan` 扩位（F4 G-Buffer 可视化同族），随批落——各批验收判据里的「直显」由此承载。
-- **U5×TAA 共用**：像素级时域共用 RT 降噪器现成的 `rtPrevViewProjFor`/jitter 基建，实现时按同口径接，不构成设计分叉（无需拍板）。
+- **U5×TAA 共用**：像素级时域与 TAA 的重投影/jitter 数学同口径（原「共用 RT 降噪器现成基建」的 `rtPrevViewProjFor`/jitter 访问器已随 B8 降噪链于 2026-11-30 删除，U5 实现时按同口径重建，不构成设计分叉（无需拍板））。

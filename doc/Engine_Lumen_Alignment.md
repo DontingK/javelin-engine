@@ -77,10 +77,10 @@
 | 29 | 重要性采样 | 默认开（按 GBuffer 粗糙度生成 BRDF-PDF 方向） | 未写 | ⌛ **开口 R8** |
 | 30 | 探针滤波 | ±1 十字 gather（disocclusion 扩 8 邻域），权重 = 深度位置 + 命中角 10° 截止 + 无效剔除 + contact shadow 距离钳制 | 同十字 gather | ⌛ 对齐 |
 | 31 | 转辐照度 | 6×6 八面体辐照度（`IrradianceFormat=1`）；SH3 仅特定组合 | 6×6 八面体（P-C=A） | ⌛ 对齐 |
-| 32 | 探针级时域 | 存在但**默认关**（`TemporalFilterProbes=0`） | 同：像素级时域为主（P-B=A），共用 `RTDenoiser` 的 prevViewProj/jitter 基建 | ⌛ 对齐 |
+| 32 | 探针级时域 | 存在但**默认关**（`TemporalFilterProbes=0`） | 同：像素级时域为主（P-B=A）；原「共用 `RTDenoiser` prevViewProj/jitter 基建」已随 B8 降噪链删除（2026-11-30），U5 按同口径对 UE 源码取证重建 | ⌛ 对齐 |
 | 33 | ShortRangeAO / bent normal | 默认开：horizon-based 全分辨率屏空间（HZB、2 slice×3 step）；bent normal 混进积分 lighting normal + multi-bounce AO 恒应用；口径是「方向修正 + 乘法遮挡」不是 `1-AO` | 进 U5 范围（P-D=A） | ⌛ 对齐 |
 | 34 | 4 探针积分 | 4 最近探针双线性 + 深度权重（`InterpolationDepthWeight=1.0`，foliage 0.25）+ 末尾清未用 tile | 同 + 随机单探针插值 | ⌛ 对齐 |
-| 35 | 像素级时域 | 速度图重投影，`HistoryDistanceThreshold=0.01`（foliage 0.03），破了丢历史 | 同口径（`rtPrevViewProjFor` 未抖动矩阵 + 3×3 min/max 钳制 + NaN 保险丝） | ⌛ 对齐 |
+| 35 | 像素级时域 | 速度图重投影，`HistoryDistanceThreshold=0.01`（foliage 0.03），破了丢历史 | 同口径（未抖动 viewProj 重投影 + 3×3 min/max 钳制 + NaN 保险丝；原 `rtPrevViewProjFor` 实现已随 B8 降噪链删除，U5 按 UE 源码取证重写） | ⌛ 对齐 |
 | 36 | 终集路径 | 三条：Irradiance Field（低端）/ Screen Probe（默认）/ ReSTIR（SM6 限定 prototype） | 只有 Screen Probe 一条 | ⊘ 不抄 **N3** |
 | 37 | 追踪形状 | 硬件路径单 Pass 内跑完整栈（屏幕追踪 → TLAS → miss 回退），无压缩分批，靠 SER | 同（HWRT 一次到底） | ⌛ 对齐 |
 
